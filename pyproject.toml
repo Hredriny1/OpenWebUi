@@ -93,7 +93,7 @@ dependencies = [
 
     "youtube-transcript-api==1.2.4",
 
-    "ddgs==9.14.4",
+    "ddgs==9.16.1",
 
     "google-cloud-storage==3.9.0",
 
