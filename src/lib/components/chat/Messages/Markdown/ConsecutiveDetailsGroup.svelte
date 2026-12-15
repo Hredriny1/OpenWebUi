@@ -3,12 +3,11 @@
 	import { getContext } from 'svelte';
 	import type { Writable } from 'svelte/store';
 	import type { i18n as i18nType } from 'i18next';
-	import { slide } from 'svelte/transition';
+	import { fly, slide } from 'svelte/transition';
 	import { quintOut } from 'svelte/easing';
 
 	import ChevronUp from '$lib/components/icons/ChevronUp.svelte';
 	import ChevronDown from '$lib/components/icons/ChevronDown.svelte';
-	import Spinner from '$lib/components/common/Spinner.svelte';
 	import Sparkles from '$lib/components/icons/Sparkles.svelte';
 	import CheckCircle from '$lib/components/icons/CheckCircle.svelte';
 	import XMark from '$lib/components/icons/XMark.svelte';
@@ -322,7 +321,9 @@
 		pendingToolTokens.length === 0 &&
 		codeInterpreterCount === 0 &&
 		toolLabels.some(Boolean)
-			? toolLabels.map((label, index) => label || toolNames[index]).join(', ')
+			? messageDone
+				? toolLabels.map((label, index) => label || toolNames[index]).join(', ')
+				: toolLabels.at(-1) || toolNames.at(-1)
 			: '';
 </script>
 
@@ -349,9 +350,7 @@
 			<div class="flex items-center gap-1.5 min-w-0">
 				<!-- Status icon -->
 				{#if hasActiveDetails}
-					<div>
-						<Spinner className="size-4" />
-					</div>
+					<!-- The shimmer alone shows activity -->
 				{:else if hasRejected}
 					<div class="text-red-400 dark:text-red-500">
 						<XMark className="size-4" strokeWidth="2.5" />
@@ -373,10 +372,20 @@
 				<!-- Summary text -->
 				<div class="flex-1 line-clamp-1">
 					{#if groupLabel}
-						<span
-							class="text-base-400 dark:text-base-500 {hasActiveDetails ? 'shimmer' : ''}"
-							title={`${prefixText} ${summaryText}`}>{groupLabel}</span
-						>
+						<div class="grid">
+							{#key toolCallCount}
+								<div
+									class="col-start-1 row-start-1 line-clamp-1"
+									in:fly={{ y: '100%', duration: 300, easing: quintOut }}
+									out:fly={{ y: '-100%', duration: 300, easing: quintOut }}
+								>
+									<span
+										class="text-base-400 dark:text-base-500 {hasActiveDetails ? 'shimmer' : ''}"
+										title={`${prefixText} ${summaryText}`}>{groupLabel}</span
+									>
+								</div>
+							{/key}
+						</div>
 					{:else if actionText}
 						<span class="text-base-500 {hasActiveDetails ? 'shimmer' : ''}">{actionText}</span>
 						{#if summaryText}

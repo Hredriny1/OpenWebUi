@@ -26,6 +26,7 @@
 		onSocketRestored,
 		config,
 		machines,
+		canUseCanvas,
 		visiblePinnedModels,
 		visibleControls,
 		selectedFolder,
@@ -145,7 +146,11 @@
 	import PlusIcon from './Sidebar/icons/Plus.svelte';
 	import MobileSwipePanel from '../common/MobileSwipePanel.svelte';
 
-	const DEFAULT_PINNED_ITEMS = ['notes', 'workspace'];
+	const DEFAULT_PINNED_ITEMS = ['library', 'workspace'];
+	// Notes and Canvas became one Library item: a saved pin of either is a pin of Library.
+	const toLibrary = (items: string[]) => [
+		...new Set(items.map((id) => (id === 'notes' || id === 'canvas' ? 'library' : id)))
+	];
 	const SIDEBAR_SECTIONS = ['teams', 'models', 'notes', 'channels', 'folders', 'chats'];
 
 	let scrollTop = 0;
@@ -313,7 +318,7 @@
 		const section = { id: uuidv4(), name: $i18n.t('New section'), folderIds: [] };
 		showFolders = true;
 		await saveFolderListSettings({ folderSections: [...folderSections, section] });
-		renamingSectionId = section.id;
+		if (showFolders) renamingSectionId = section.id;
 	};
 
 	// Machines with top-level folders, the only ones worth filtering by
@@ -449,7 +454,7 @@
 	};
 
 	// New Chat and Search are always shown; a saved order without them puts them first.
-	$: savedPinnedItems = $settings?.pinnedMenuItems ?? DEFAULT_PINNED_ITEMS;
+	$: savedPinnedItems = toLibrary($settings?.pinnedMenuItems ?? DEFAULT_PINNED_ITEMS);
 	$: pinnedItems = [
 		...['newChat', 'search'].filter((id) => !savedPinnedItems.includes(id)),
 		...savedPinnedItems
@@ -457,10 +462,11 @@
 
 	$: isMenuItemVisible = (id) => {
 		switch (id) {
-			case 'notes':
+			case 'library':
 				return (
-					($config?.features?.enable_notes ?? false) &&
-					($user?.role === 'admin' || ($user?.permissions?.features?.notes ?? true))
+					(($config?.features?.enable_notes ?? false) &&
+						($user?.role === 'admin' || ($user?.permissions?.features?.notes ?? true))) ||
+					$canUseCanvas
 				);
 			case 'workspace':
 				return (
@@ -493,7 +499,7 @@
 	// Reactive so labels re-render on language change: the template calls it untracked.
 	$: getMenuItemMeta = (id) => {
 		const items = {
-			notes: { label: $i18n.t('Notes'), href: '/notes', iconType: 'note' },
+			library: { label: $i18n.t('Library'), href: '/library', iconType: 'library' },
 			workspace: { label: $i18n.t('Workspace'), href: '/workspace', iconType: 'workspace' },
 			automations: { label: $i18n.t('Automations'), href: '/automations', iconType: 'automations' },
 			calendar: { label: $i18n.t('Calendar'), href: '/calendar', iconType: 'calendar' },
@@ -541,6 +547,8 @@
 
 	$: hiddenSections = $settings?.sidebarSectionHidden ?? [];
 	$: visibleSections = availableSections.filter((id) => !hiddenSections.includes(id));
+	$: if (!visibleSections.includes('folders')) showFoldersMenu = false;
+	$: if (!visibleSections.includes('chats')) showChatsMenu = false;
 
 	const toggleSection = async (id: string) => {
 		const next = hiddenSections.includes(id)
@@ -935,7 +943,9 @@
 				const content = e.target.result;
 
 				try {
-					const chatItems = JSON.parse(content);
+					let chatItems = JSON.parse(content);
+					if (chatItems?.chat) chatItems = [chatItems];
+					if (!Array.isArray(chatItems)) throw new Error('Expected a chat or a list of chats');
 					importChatHandler(chatItems);
 				} catch {
 					toast.error($i18n.t(`Invalid file format.`));
@@ -1131,6 +1141,7 @@
 			}),
 			showSidebar.subscribe(async (value) => {
 				localStorage.sidebar = value;
+				if ($mobile && value && $showTabs) showTabs.set(false);
 
 				// nav element is not available on the first render
 				const navElement = document.getElementsByTagName('nav')[0];
@@ -1321,7 +1332,8 @@
 		selectedFolder.set(null);
 		closeMobileSidebar();
 
-		if (appLayout?.initNewChat) await appLayout.initNewChat({ preserveTabs: true });
+		if (appLayout?.initNewChat && !$page.url.pathname.startsWith('/teams/'))
+			await appLayout.initNewChat({ preserveTabs: true });
 		else await goto('/');
 	};
 
@@ -1647,7 +1659,7 @@
 										<div
 											class="self-center flex size-[calc(30px*var(--app-text-scale,1))] items-center justify-center rounded-xl transition group-hover:bg-base-100 dark:group-hover:bg-base-900"
 										>
-											{#if itemId === 'notes'}
+											{#if itemId === 'library'}
 												<NotesIcon className="size-3.75" strokeWidth="1.5" />
 											{:else if itemId === 'workspace'}
 												<WorkspaceIcon className="size-3.75" strokeWidth="1.5" />
@@ -1836,7 +1848,7 @@
 								{@const meta = getMenuItemMeta(itemId)}
 								{#if itemId === 'newChat'}
 									<div
-										class="px-1 flex justify-center text-base-700 dark:text-base-300"
+										class="@container px-1 flex justify-center text-base-700 dark:text-base-300"
 										data-id={itemId}
 									>
 										<a
@@ -1857,12 +1869,12 @@
 												</div>
 											</div>
 
-											<HotkeyHint name="newChat" className=" hover-reveal " />
+											<HotkeyHint name="newChat" className=" hover-reveal @max-[11.5rem]:hidden " />
 										</a>
 									</div>
 								{:else if itemId === 'search'}
 									<div
-										class="px-1 flex justify-center text-base-700 dark:text-base-300"
+										class="@container px-1 flex justify-center text-base-700 dark:text-base-300"
 										data-id={itemId}
 									>
 										<button
@@ -1883,7 +1895,7 @@
 													{$i18n.t('Search')}
 												</div>
 											</div>
-											<HotkeyHint name="search" className=" hover-reveal " />
+											<HotkeyHint name="search" className=" hover-reveal @max-[8.5rem]:hidden " />
 										</button>
 									</div>
 								{:else if meta && isMenuItemVisible(itemId)}
@@ -1900,7 +1912,7 @@
 											aria-label={$i18n.t(meta.label)}
 										>
 											<div class="self-center flex size-4 shrink-0 items-center justify-center">
-												{#if itemId === 'notes'}
+												{#if itemId === 'library'}
 													<NotesIcon className="size-3.75" strokeWidth="1.5" />
 												{:else if itemId === 'workspace'}
 													<WorkspaceIcon className="size-3.75" strokeWidth="1.5" />
@@ -2052,6 +2064,9 @@
 										id="sidebar-folders"
 										bind:open={showFolders}
 										name={$i18n.t('Folders')}
+										on:change={(e) => {
+											if (!e.detail) renamingSectionId = null;
+										}}
 										onAdd={directoryMachines.length
 											? null
 											: () => {

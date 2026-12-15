@@ -10,7 +10,6 @@ from urllib.parse import quote, urlparse
 
 import aiofiles
 import aiohttp
-from aiocache import cached
 from fastapi import APIRouter, Depends, HTTPException, Request, status
 from fastapi.responses import (
     FileResponse,
@@ -44,6 +43,7 @@ from open_webui.utils.access_control import check_model_access, has_connection_a
 from open_webui.utils.anthropic import ANTHROPIC_VERSION, get_anthropic_models, is_anthropic_url
 from open_webui.utils.audit import set_audit_model
 from open_webui.utils.auth import get_admin_user, get_verified_user
+from open_webui.utils.cache import cached
 from open_webui.utils.headers import bearer_auth_header, get_headers_and_cookies, include_user_info_headers
 from open_webui.utils.json_codec import JSONCodec
 from open_webui.utils.misc import convert_logit_bias_input_to_json, get_provider_function, merge_tool_call_batches
@@ -569,7 +569,9 @@ async def speech(request: Request, user=Depends(get_verified_user)):
 
     idx = None
     try:
-        _, api_base_urls, _, _ = await get_openai_runtime_config()
+        enable_openai_api, api_base_urls, _, _ = await get_openai_runtime_config()
+        if not enable_openai_api:
+            raise HTTPException(status_code=503, detail='OpenAI API is disabled')
         idx = api_base_urls.index('https://api.openai.com/v1')
 
         body = await request.body()
@@ -585,6 +587,8 @@ async def speech(request: Request, user=Depends(get_verified_user)):
             return FileResponse(file_path)
 
         url, key, api_config = await get_openai_connection(idx)
+        if not api_config.get('enable', True):
+            raise HTTPException(status_code=503, detail='Connection is disabled')
 
         headers, cookies = await get_headers_and_cookies(request, url, key, api_config, user=user)
 
@@ -753,8 +757,6 @@ async def get_filtered_models(models, user, db=None):
 
 @cached(
     ttl=MODELS_CACHE_TTL,
-    # key_builder (not key) is the per-call hook in aiocache 0.12; `key=` is a
-    # static key, so a `key=lambda` collapsed every caller to one shared entry.
     key_builder=lambda _func, request, user=None: f'openai_all_models_{user.id}' if user else 'openai_all_models',
 )
 async def get_all_models(request: Request, user: UserModel) -> dict[str, list]:
@@ -1761,7 +1763,6 @@ async def embeddings(request: Request, form_data: dict, user):
     Returns:
         dict: OpenAI-compatible embeddings response.
     """
-    idx = 0
     # Find correct backend url/key based on model
     model_id = form_data.get('model')
     # Check if model is already in app state cache to avoid expensive get_all_models() call
@@ -1769,8 +1770,9 @@ async def embeddings(request: Request, form_data: dict, user):
     if not models or model_id not in models:
         await get_all_models(request, user=user)
         models = request.app.state.OPENAI_MODELS
-    if model_id in models:
-        idx = models[model_id]['urlIdx']
+    if model_id not in models:
+        raise HTTPException(status_code=404, detail=ERROR_MESSAGES.MODEL_NOT_FOUND(model_id))
+    idx = models[model_id]['urlIdx']
 
     url, key, api_config = await get_openai_connection(idx)
 
@@ -1891,20 +1893,19 @@ async def responses(
     payload = form_data.model_dump(exclude_none=True)
     is_streaming_request = bool(payload.get('stream', False))
 
-    idx = 0
     model_id = form_data.model
     set_audit_model(model_id)
 
     # Enforce per-model access control
     await check_model_access(user, await Models.get_model_by_id(model_id), BYPASS_MODEL_ACCESS_CONTROL)
 
-    if model_id:
+    models = request.app.state.OPENAI_MODELS
+    if not models or model_id not in models:
+        await get_all_models(request, user=user)
         models = request.app.state.OPENAI_MODELS
-        if not models or model_id not in models:
-            await get_all_models(request, user=user)
-            models = request.app.state.OPENAI_MODELS
-        if model_id in models:
-            idx = models[model_id]['urlIdx']
+    if model_id not in models:
+        raise HTTPException(status_code=404, detail=ERROR_MESSAGES.MODEL_NOT_FOUND(model_id))
+    idx = models[model_id]['urlIdx']
 
     url, key, api_config = await get_openai_connection(idx)
 

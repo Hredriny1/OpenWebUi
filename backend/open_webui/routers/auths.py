@@ -137,10 +137,12 @@ ADMIN_CONFIG_KEYS = {
     'ENABLE_CHANNELS': 'channels.enable',
     'ENABLE_TEAMS': 'teams.enable',
     'ENABLE_TASKS': 'tasks.enable',
+    'ENABLE_CANVAS': 'canvas.enable',
     'ENABLE_COMMENTS': 'comments.enable',
     'ENABLE_NOTIFICATIONS': 'notifications.enable',
     'ENABLE_ENCRYPTED_CHANNELS': 'channels.encryption.enable',
     'ENABLE_APPS': 'apps.enable',
+    'ENABLE_TETHER': 'tether.enable',
     'CHANNEL_MODEL_RESPONSE_MODE': 'channels.model_response_mode',
     'ENABLE_CALENDAR': 'calendar.enable',
     'ENABLE_CALENDAR_SUBSCRIPTIONS': 'calendar.subscriptions.enable',
@@ -619,7 +621,7 @@ async def ldap_auth(
 
                     # Atomically check if this is the only user *after* the
                     # insert.  Only the single user present should become admin.
-                    if await Users.get_num_users(db=db) == 1:
+                    if await Users.get_num_users(db=db, include_archived=True) == 1:
                         await Users.update_user_role_by_id(user.id, 'admin', db=db)
                         user = await Users.get_user_by_id(user.id, db=db)
 
@@ -647,6 +649,8 @@ async def ldap_auth(
             user = await Auths.authenticate_user_by_email(email, db=db)
 
             if user:
+                if user.archived_at:
+                    raise HTTPException(status.HTTP_403_FORBIDDEN, detail=ERROR_MESSAGES.ACCESS_PROHIBITED)
                 if ENABLE_LDAP_GROUP_MANAGEMENT and user_groups:
                     try:
                         if ENABLE_LDAP_GROUP_CREATION:
@@ -718,6 +722,8 @@ async def signin(
 
         user = await Auths.authenticate_user_by_email(email, db=db)
         if user:
+            if user.archived_at:
+                raise HTTPException(status.HTTP_403_FORBIDDEN, detail=ERROR_MESSAGES.ACCESS_PROHIBITED)
             if WEBUI_AUTH_TRUSTED_GROUPS_HEADER:
                 group_names = request.headers.get(WEBUI_AUTH_TRUSTED_GROUPS_HEADER, '').split(',')
                 group_names = [name.strip() for name in group_names if name.strip()]
@@ -850,7 +856,7 @@ async def signup_handler(
 
     # Atomically check if this is the only user *after* the insert.
     # Only the single user present at this point should become admin.
-    if await Users.get_num_users(db=db) == 1:
+    if await Users.get_num_users(db=db, include_archived=True) == 1:
         await Users.update_user_role_by_id(user.id, 'admin', db=db)
         user = await Users.get_user_by_id(user.id, db=db)
         await Config.upsert({'ui.enable_signup': False})
@@ -1214,10 +1220,12 @@ class AdminConfig(MfaConfigForm):
     ENABLE_CHANNELS: bool
     ENABLE_TEAMS: bool = False
     ENABLE_TASKS: bool = False
+    ENABLE_CANVAS: bool = False
     ENABLE_COMMENTS: bool = False
     ENABLE_NOTIFICATIONS: bool = True
     ENABLE_ENCRYPTED_CHANNELS: bool = False
     ENABLE_APPS: bool = False
+    ENABLE_TETHER: bool = True
     CHANNEL_MODEL_RESPONSE_MODE: str = 'thread'
     ENABLE_CALENDAR: bool
     ENABLE_CALENDAR_SUBSCRIPTIONS: bool = True
@@ -1288,6 +1296,8 @@ async def update_admin_config(request: Request, form_data: AdminConfig, user=Dep
         updates.pop('notifications.enable', None)
     if 'ENABLE_APPS' not in form_data.model_fields_set:
         updates.pop('apps.enable', None)
+    if 'ENABLE_TETHER' not in form_data.model_fields_set:
+        updates.pop('tether.enable', None)
     if 'I18N' not in form_data.model_fields_set:
         updates.pop('ui.i18n', None)
     if 'ENABLE_SKILL_LAZY_LOADING' not in form_data.model_fields_set:
@@ -1774,9 +1784,15 @@ async def token_exchange(
     if not user and await Config.get('oauth.merge_accounts_by_email'):
         # Try to find by email if merge is enabled
         user = await Users.get_user_by_email(email, db=db)
-        if user:
+        if user and not user.archived_at:
             # Link the OAuth sub to this user
             user = await Users.update_user_oauth_by_id(user.id, provider, sub, db=db) or user
+
+    if user and user.archived_at:
+        raise HTTPException(
+            status_code=status.HTTP_403_FORBIDDEN,
+            detail=ERROR_MESSAGES.ACCESS_PROHIBITED,
+        )
 
     if user:
         provider_oauth = (user.oauth or {}).get(provider) if isinstance(user.oauth, dict) else None

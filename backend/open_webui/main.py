@@ -68,6 +68,7 @@ from open_webui.config import (
     ONEDRIVE_CLIENT_ID_PERSONAL,
     ONEDRIVE_SHAREPOINT_TENANT_ID,
     ONEDRIVE_SHAREPOINT_URL,
+    SAML_IDP_METADATA_URL,
     STATIC_DIR,
     THREAD_POOL_SIZE,
     THREAD_POOL_THREAD_NAME_PREFIX,
@@ -98,6 +99,7 @@ from open_webui.env import (
     ENABLE_PLUGINS,
     ENABLE_PUBLIC_ACTIVE_USERS_COUNT,
     ENABLE_PYODIDE_FILE_PERSISTENCE,
+    ENABLE_RUNTIMES,
     # SCIM
     ENABLE_SCIM,
     ENABLE_SIGNUP_PASSWORD_CONFIRMATION,
@@ -163,6 +165,7 @@ from open_webui.routers import (
     auths,
     automations,
     calendar,
+    canvases,
     channels,
     chats,
     comments,
@@ -186,6 +189,7 @@ from open_webui.routers import (
     pipelines,
     prompts,
     retrieval,
+    runtimes,
     scim,
     search,
     skills,
@@ -264,7 +268,7 @@ from open_webui.utils.embeddings import generate_embeddings
 from open_webui.utils.headers import get_headers_and_cookies
 from open_webui.utils.images.connections import migrate_legacy_image_config
 from open_webui.utils.json_codec import JSONCodec
-from open_webui.utils.json_response import apply_orjson_http_json
+from open_webui.utils.json_response import apply_jiter_request_json
 from open_webui.utils.logger import start_logger
 from open_webui.utils.middleware import (
     background_tasks_handler,
@@ -301,6 +305,7 @@ from open_webui.utils.plugin import install_tool_and_function_dependencies
 from open_webui.utils.recurrence import RecurrenceEvaluationTimeout
 from open_webui.utils.redis import get_redis_client
 from open_webui.utils.session_pool import cleanup_response, get_client_timeout, get_session, stream_wrapper
+from open_webui.utils.tether import can_use_tether
 from open_webui.utils.tool_approval import (
     ResolveToolCallForm,
     build_tool_approval_resume_payload,
@@ -589,9 +594,8 @@ async def lifespan(app: FastAPI):
     await publish_event(request, EVENTS.SYSTEM_SHUTDOWN_COMPLETED, source='system')
 
 
-# ENABLE_ORJSON: orjson for request-body parsing and JSONResponse bodies;
-# response_model routes keep FastAPI's Pydantic fast path either way.
-apply_orjson_http_json()
+# ENABLE_JITER: jiter for request-body parsing; responses keep starlette's and FastAPI's own encoders.
+apply_jiter_request_json()
 
 # LICENSE covers this Open WebUI API metadata identifier.
 # Do not alter, remove, obscure, or replace it except as LICENSE permits:
@@ -810,6 +814,7 @@ app.include_router(channels.router, prefix='/api/v1/channels', tags=['channels']
 app.include_router(chats.router, prefix='/api/v1/chats', tags=['chats'])
 app.include_router(comments.router, prefix='/api/v1/comments', tags=['comments'])
 app.include_router(notes.router, prefix='/api/v1/notes', tags=['notes'])
+app.include_router(canvases.router, prefix='/api/v1/canvases', tags=['canvases'])
 app.include_router(search.router, prefix='/api/v1/search', tags=['search'])
 
 
@@ -833,12 +838,20 @@ if ENABLE_ADMIN_ANALYTICS:
     app.include_router(analytics.router, prefix='/api/v1/analytics', tags=['analytics'])
 app.include_router(utils.router, prefix='/api/v1/utils', tags=['utils'])
 app.include_router(machines.router, prefix='/api/v1/machines', tags=['machines'])
+if ENABLE_RUNTIMES:
+    app.include_router(runtimes.router, prefix='/api/v1/runtimes', tags=['runtimes'])
 app.include_router(automations.router, prefix='/api/v1/automations', tags=['automations'])
 app.include_router(calendar.router, prefix='/api/v1/calendars', tags=['calendars'])
 
 # SCIM 2.0 API for identity management
 if ENABLE_SCIM:
     app.include_router(scim.router, prefix='/api/v1/scim/v2', tags=['scim'])
+
+# SAML 2.0 sign-in; imported only when configured, and mounted before /oauth/{provider}/login
+if SAML_IDP_METADATA_URL:
+    from open_webui.routers import saml
+
+    app.include_router(saml.router, prefix='/oauth/saml', tags=['saml'])
 
 
 # Chat Endpoints
@@ -1185,6 +1198,9 @@ async def chat_completion(
 
         # Read before the fallback below can rebind model to a different one.
         model_capabilities = ((model.get('info') or {}).get('meta') or {}).get('capabilities') or {}
+        # A model can turn off its chats' background tasks; capability keys are the task names.
+        if tasks:
+            tasks = {key: value and model_capabilities.get(key, True) for key, value in tasks.items()}
 
         # Model params: global defaults as base, per-model overrides win
         default_model_params = copy.deepcopy(await Config.get('models.default_params', {}) or {})
@@ -1362,6 +1378,7 @@ async def chat_completion(
         elif is_new_chat and agent_model:
             initial_title_generation = False  # Still give agent chats a first-message title.
 
+        reload_chat = False
         if metadata.get('chat_id') and user:
             chat_id = metadata['chat_id']
 
@@ -1533,7 +1550,7 @@ async def chat_completion(
                                 [
                                     file_item.get('id')
                                     for file_item in user_message_files
-                                    if file_item.get('type') == 'file'
+                                    if file_item.get('type') in ('file', 'filesystem')
                                 ],
                                 user.id,
                             )
@@ -1607,8 +1624,8 @@ async def chat_completion(
                             for mid, message in turn['messages'].items()
                         }
                         await event_emitter({'type': 'chat:messages', 'data': turn})
-                        if queue and user_message.get('parentId') != parent_id:
-                            await event_emitter({'type': 'chat:reload'})
+                        if (queue and user_message.get('parentId') != parent_id) or metadata.get('automation_id'):
+                            reload_chat = True
                         user_message_id = user_message.get('id')
                         await emit_chat_list_event({**metadata, 'message_id': user_message_id}, chat_id)
                         for message_id, message in turn['messages'].items():
@@ -1656,7 +1673,11 @@ async def chat_completion(
                         await Chats.insert_chat_files(
                             chat_id,
                             user_message.get('id'),
-                            [file.get('id') for file in user_message_files if file.get('type') == 'file'],
+                            [
+                                file.get('id')
+                                for file in user_message_files
+                                if file.get('type') in ('file', 'filesystem')
+                            ],
                             user.id,
                         )
 
@@ -1964,6 +1985,8 @@ async def chat_completion(
             if event_emitter:
                 folder_id = metadata.get('folder_id') or await Chats.get_chat_folder_id(chat_id, user.id)
                 await event_emitter({'type': 'chat:active', 'data': {'active': True, 'folder_id': folder_id}})
+                if reload_chat:
+                    await event_emitter({'type': 'chat:reload'})
 
         # Automation chat runs must finish before their caller records success.
         if metadata.get('automation_id'):
@@ -1999,9 +2022,8 @@ async def resolve_chat_message_tool_call(
     message_id: str,
     form_data: ResolveToolCallForm,
     user=Depends(get_verified_user),
-    db: AsyncSession = Depends(get_async_session),
 ):
-    resolution = await resolve_tool_call_output(id, message_id, form_data, user, db=db)
+    resolution = await resolve_tool_call_output(id, message_id, form_data, user)
     if resolution['resume'] is None:
         return {'status': True, 'chat_id': id, 'message_id': message_id, 'run_ids': []}
     request.state.tool_approval_resume = (id, message_id, resolution['resume'])
@@ -2378,12 +2400,7 @@ async def get_app_config(request: Request):
                 detail='Invalid token',
             )
         if data is not None and 'id' in data:
-            try:
-                user = await get_token_user(data, request.app.state.redis)
-            except HTTPException as e:
-                # A deleted or deactivated account gets the public config
-                if e.status_code != status.HTTP_401_UNAUTHORIZED:
-                    raise
+            user = await get_token_user(data, request.app.state.redis)
 
     group_defaults = None
     if user is not None and user.role in ('admin', 'user'):
@@ -2412,6 +2429,7 @@ async def get_app_config(request: Request):
         'channels.encryption.enable',
         'teams.enable',
         'tasks.enable',
+        'canvas.enable',
         'apps.enable',
         'calendar.enable',
         'calendar.subscriptions.enable',
@@ -2444,6 +2462,7 @@ async def get_app_config(request: Request):
         'onedrive.enable',
         'memories.enable',
         'subagents.enable',
+        'tether.enable',
         'skills.lazy_loading.enable',
         'ui.default_models',
         'ui.default_pinned_models',
@@ -2495,7 +2514,9 @@ async def get_app_config(request: Request):
         'features': {
             'slim': USE_SLIM,
             'auth_sessions': True,
-            'tether': ENABLE_WEBSOCKET_SUPPORT and (UVICORN_WORKERS == 1 or bool(REDIS_URL)),
+            'tether': ENABLE_WEBSOCKET_SUPPORT
+            and (UVICORN_WORKERS == 1 or bool(REDIS_URL))
+            and (await can_use_tether(user) if user else config.get('tether.enable')),
             # Public: required by login/signup page pre-auth
             'auth': WEBUI_AUTH,
             'auth_trusted_header': bool(WEBUI_AUTH_TRUSTED_EMAIL_HEADER),
@@ -2523,6 +2544,7 @@ async def get_app_config(request: Request):
                     'enable_tools': ENABLE_TOOLS,
                     'enable_functions': ENABLE_FUNCTIONS,
                     'enable_tool_servers': ENABLE_TOOL_SERVERS,
+                    'enable_runtimes': ENABLE_RUNTIMES,
                     'enable_machines': ENABLE_TOOL_SERVERS
                     and any(connection.get('enabled', True) for connection in config.get('machines.connections') or []),
                     'enable_folders': config.get('folders.enable'),
@@ -2530,6 +2552,7 @@ async def get_app_config(request: Request):
                     'enable_channels': config.get('channels.enable'),
                     'enable_teams': config.get('teams.enable'),
                     'enable_tasks': config.get('tasks.enable'),
+                    'enable_canvas': config.get('canvas.enable'),
                     'enable_encrypted_channels': config.get('channels.encryption.enable'),
                     'enable_apps': config.get('apps.enable'),
                     'enable_calendar': config.get('calendar.enable'),

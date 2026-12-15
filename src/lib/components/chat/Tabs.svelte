@@ -24,7 +24,12 @@
 	import Sortable from 'sortablejs';
 	import { beforeNavigate, pushState } from '$app/navigation';
 	import { WEBUI_NAME } from '$lib/stores';
+	import dayjs from '$lib/dayjs';
+	import { createCanvas } from '$lib/apis/canvases';
+	import { createNoteHandler } from '$lib/components/notes/utils';
+	import { refreshFolderChatLists } from '$lib/stores/chatList';
 	import type Chat from './Chat.svelte';
+	import type { OpenMachinePath } from './Messages/machinePaths';
 	import { pageTabKey } from './Tabs/tabs';
 	import Page from './Tabs/Page.svelte';
 	let pageViews: Record<string, Page> = {};
@@ -35,12 +40,15 @@
 		replace?: boolean;
 	} | null = null;
 	import {
+		canUseCanvas,
+		canUseNotes,
 		config,
 		embed,
 		temporaryChat,
 		machines,
 		selectedFolder,
 		showTabs,
+		showSettings,
 		activeChatTabId,
 		chatTabRequest,
 		showSidebar,
@@ -104,6 +112,7 @@
 	import HashtagIcon from '$lib/components/icons/Hashtag.svelte';
 	import NotesIcon from '$lib/components/layout/Sidebar/icons/Notes.svelte';
 	import TaskListIcon from '$lib/components/icons/TaskList.svelte';
+	import CanvasIcon from '$lib/components/icons/Canvas.svelte';
 	import WorkspaceIcon from '$lib/components/layout/Sidebar/icons/Workspace.svelte';
 	import ClockIcon from '$lib/components/layout/Sidebar/icons/Clock.svelte';
 	import CalendarIcon from '$lib/components/layout/Sidebar/icons/Calendar.svelte';
@@ -220,10 +229,7 @@
 	$: mainTabLabel = mainTabSection ? `${mainTabTitle} › ${mainTabSection}` : mainTabTitle;
 	/** What the open tabs belong to: the folder on screen, or the chat. */
 	$: panelChatId = mainTabFolder && $user ? folderSessionId(mainTabFolder.id, $user.id) : chatId;
-	export let getEmbeddedDraft: (
-		text?: string,
-		files?: any[]
-	) => NonNullable<ComponentProps<Chat>['embeddedDraft']>;
+	export let getEmbeddedDraft: () => NonNullable<ComponentProps<Chat>['embeddedDraft']>;
 	$: if (
 		viewReady &&
 		!chatLoading &&
@@ -232,7 +238,7 @@
 		'folderId' in $chatTabRequest &&
 		$chatTabRequest.folderId === mainTabFolder?.id
 	) {
-		const savedId = $chatTabRequest.chatId;
+		const { chatId: savedId, draft } = $chatTabRequest;
 		chatTabRequest.set(null);
 		if (savedId) {
 			// A chat in this folder opens among the folder's tabs, or shows the tab it already has.
@@ -243,7 +249,9 @@
 				label: $i18n.t('Chat'),
 				chatId: savedId
 			});
-		} else if (mainTabFolder?.canEdit) openFeatureTab('chat');
+		} else if (mainTabFolder?.canEdit) {
+			openFeatureTab('chat', false, { ...getEmbeddedDraft(), ...draft });
+		}
 	}
 	export let mainChatHref = '/';
 	export let tabTitleEditor: import('svelte').Snippet | undefined = undefined;
@@ -276,6 +284,9 @@
 	let gitViews: Record<string, GitBar> = {};
 	let chatViews: Record<string, ChatTab> = {};
 	let chatTitleEditors: Record<string, import('svelte').Snippet | undefined> = {};
+	// A page tab's own buttons and rename field, as a chat's.
+	let pageTabActions: Record<string, import('svelte').Snippet | undefined> = {};
+	let pageTitleEditors: Record<string, import('svelte').Snippet | undefined> = {};
 	let chatTabActions: Record<string, import('svelte').Snippet | undefined> = {};
 	let chatTabBarActions: Record<string, import('svelte').Snippet | undefined> = {};
 	let chatStreamingStates: Record<string, boolean> = {};
@@ -519,14 +530,15 @@
 		captureView();
 		// A returning component must read disk before restoring its cached draft.
 		for (const tab of tabs.tabs) {
-			if (tab.machineId && !isMachineReachable(tab.machineId)) delete dirtyFiles[tab.id];
+			if (tab.machineId && !isMachineReachable(tab.machineId, tab.chatId))
+				delete dirtyFiles[tab.id];
 		}
 		dirtyFiles = { ...dirtyFiles };
 	};
 	$: if (isMounted && viewReady)
 		forgetDraftsForUnreachableMachines($machines, $settings, $config, $user);
 	const resolveTabConnection = (tab: Tab) => {
-		if (!tab.machineId || !isMachineReachable(tab.machineId)) return null;
+		if (!tab.machineId || !isMachineReachable(tab.machineId, tab.chatId)) return null;
 		const target = resolveMachineTarget(
 			tab.machineId,
 			$machines ?? [],
@@ -682,11 +694,12 @@
 	const pageIcons: Record<string, typeof NotesIcon> = {
 		notes: NotesIcon,
 		tasks: TaskListIcon,
+		canvases: CanvasIcon,
+		library: NotesIcon,
 		workspace: WorkspaceIcon,
 		automations: ClockIcon,
 		calendar: CalendarIcon,
 		playground: CodeIcon,
-		home: HomeIcon,
 		channels: HashtagIcon
 	};
 	const getTabIcon = (kind: Tab['kind']) =>
@@ -734,11 +747,19 @@
 	};
 	let historyEntry = `${get(page).state.tab} ${get(page).url.pathname}`;
 	let poppedHref = '';
+	// An open chat keeps its URL while other tabs are in front. A folder's chats are tabs too.
+	const canChangeUrl = (href: string) =>
+		href === mainChatHref ||
+		(!chatId &&
+			(href.startsWith('/c/') ||
+				!tabs.tabs.some((tab) => tab.chatId && location.pathname === `/c/${tab.chatId}`)));
 	const addHistoryEntry = (href: string) => {
 		if (new URL(href, location.origin).pathname === location.pathname) return;
+		// One entry is enough for Back to return to the chat.
+		if (!canChangeUrl(href) && activeTab?.kind === 'page') return;
 		const tab = uuidv4();
 		historyEntry = `${tab} ${get(page).url.pathname}`;
-		pushState(href, { ...get(page).state, tab });
+		pushState(canChangeUrl(href) ? href : '', { ...get(page).state, tab });
 	};
 	const showAddressed = () => {
 		if (location.pathname !== new URL(mainChatHref, location.origin).pathname) {
@@ -830,7 +851,8 @@
 			(tab) =>
 				(tab.href && pageTabKey(new URL(tab.href, location.origin)) === pageTabKey(url)) ||
 				(tab.kind === 'chat' && tab.chatId && url.pathname === `/c/${tab.chatId}`) ||
-				(url.pathname === '/workspace' && tab.href?.startsWith('/workspace/'))
+				(url.pathname === '/workspace' && tab.href?.startsWith('/workspace/')) ||
+				(url.pathname === '/library' && tab.href?.startsWith('/library/'))
 		);
 	// A folder's tabs are not there yet while the chat being left is still shown.
 	const isPanelViewReady = (id: string | null, entry: ChatViewEntry | null) =>
@@ -859,10 +881,34 @@
 			if (
 				existing.kind === 'page' &&
 				existing.href !== request.href &&
-				url.pathname !== '/workspace'
+				url.pathname !== '/workspace' &&
+				url.pathname !== '/library'
 			)
 				void navigatePageTab(existing.id, request.href);
 		} else openPanel(createPageTab(request), request.inSplit);
+	};
+	const openNewNote = async () => {
+		const folderId = mainTabFolder?.id;
+		const note = await createNoteHandler(
+			dayjs().locale($i18n.language).format('YYYY-MM-DD'),
+			'',
+			'',
+			folderId
+		);
+		if (!note) return;
+		openPageTab({ href: `/notes/${note.id}`, label: note.title });
+		if (folderId) void refreshFolderChatLists(folderId);
+	};
+	const openNewCanvas = async () => {
+		const canvas = await createCanvas(
+			localStorage.token,
+			$i18n.t('Untitled canvas'),
+			mainTabFolder?.id
+		).catch((error) => {
+			toast.error(`${error}`);
+			return null;
+		});
+		if (canvas) openPageTab({ href: `/canvases/${canvas.id}`, label: canvas.title });
 	};
 	/** Brings the live shells and browsers of a chat into its folder's tabs. */
 	export const joinChatSessions = async (id: string) => {
@@ -922,82 +968,67 @@
 		if (duplicate) void closeTab(duplicate.id);
 	}
 
-	const openFiles = (
-		machineId = $selectedMachineId,
-		directory?: string,
-		newTab = false,
-		sourceModelId = modelId
-	) => {
-		if (!machineId && !showFilesTab)
-			return askForMachine(() => openFiles($selectedMachineId, directory, newTab, sourceModelId));
-		if (machineId ? !isMachineReachable(machineId) : !showFilesTab) return;
-		const target = resolveMachineTarget(machineId, $machines ?? [], localStorage.token, {
-			chatId: panelChatId,
-			modelId: sourceModelId ?? null
-		});
-		const pinnedModel = target?.context.modelId ?? null;
+	// Keep a side chat's files on the connection that produced them.
+	const fileChatId = (target: MachineTarget | null) =>
+		target?.context.chatId && target.context.chatId !== panelChatId
+			? target.context.chatId
+			: undefined;
+	const sameFileTarget = (tab: Tab, target: MachineTarget | null) =>
+		tab.machineId === target?.selector &&
+		(tab.chatId ?? undefined) === fileChatId(target) &&
+		(tab.target?.context.modelId ?? null) === (target?.context.modelId ?? null);
+
+	export const openMachinePath: OpenMachinePath = (target, path, type) => {
+		if (type === 'directory') openFiles(target, path);
+		else openFile(path, target);
+	};
+
+	const openFiles = (target = selectedConnection, directory?: string, newTab = false) => {
+		if (!target && !showFilesTab)
+			return askForMachine(() => openFiles(selectedConnection, directory, newTab));
+		const machineId = target?.selector;
+		const matches = (tab: Tab) => tab.kind === 'files' && sameFileTarget(tab, target);
 		const existing = newTab
 			? undefined
-			: (tabs.tabs.find(
-					(tab) =>
-						tab.id === tabs.activeId &&
-						tab.kind === 'files' &&
-						(tab.machineId ?? null) === machineId &&
-						(tab.target?.context.modelId ?? null) === pinnedModel
-				) ??
-				tabs.tabs.find(
-					(tab) =>
-						tab.kind === 'files' &&
-						(tab.machineId ?? null) === machineId &&
-						(tab.target?.context.modelId ?? null) === pinnedModel
-				));
+			: (tabs.tabs.find((tab) => tab.id === tabs.activeId && matches(tab)) ??
+				tabs.tabs.find(matches));
 		if (!existing && machineContext?.machineId === machineId)
-			directory ??= machineContext.currentDirectory || undefined;
+			directory ??= machineContext?.currentDirectory || undefined;
 		const id = existing?.id ?? uuidv4();
 		openPanel({
 			id,
 			kind: 'files',
 			label: $i18n.t('Files'),
-			machineId: machineId ?? undefined,
+			machineId,
 			target: target ?? undefined,
+			chatId: fileChatId(target),
 			path: directory
 		});
 		const view = fileViews[id];
 		if (
 			directory &&
-			view &&
-			view.captureView()?.directory?.replace(/\/+$/, '') !== directory.replace(/\/+$/, '')
+			view?.captureView?.()?.directory?.replace(/\/+$/, '') !== directory.replace(/\/+$/, '')
 		)
-			void view.browseDirectory(directory);
+			void view?.browseDirectory?.(directory);
 	};
-	const openFile = (
-		path: string,
-		machineId: string,
-		page?: number | null,
-		sourceModelId = modelId
-	) => {
-		if (!isMachineReachable(machineId)) return;
-		const target = resolveMachineTarget(machineId, $machines ?? [], localStorage.token, {
-			chatId: panelChatId,
-			modelId: sourceModelId ?? null
-		});
-		const pinnedModel = target?.context.modelId ?? null;
+	const openFile = (path: string, target = selectedConnection, page?: number | null) => {
+		if (!target) return;
+		const { selector: machineId, context } = target;
+		const sourceChatId = fileChatId(target);
 		path = path.replace(/\\/g, '/').replace(/\/{2,}/g, '/');
+		const existing = tabs.tabs.find(
+			(tab) =>
+				tab.kind === 'file' && !tab.untitled && tab.path === path && sameFileTarget(tab, target)
+		);
 		const id =
-			tabs.tabs.find(
-				(tab) =>
-					tab.kind === 'file' &&
-					!tab.untitled &&
-					tab.machineId === machineId &&
-					(tab.target?.context.modelId ?? null) === pinnedModel &&
-					tab.path === path
-			)?.id ?? fileTabId(JSON.stringify([machineId, pinnedModel]), path);
+			existing?.id ?? fileTabId(JSON.stringify([machineId, context.modelId, sourceChatId]), path);
 		openPanel({
 			id,
 			kind: 'file',
 			label: path.split('/').pop() || path,
-			machineId: machineId,
-			target: target ?? undefined,
+			machineId,
+			target,
+			chatId: sourceChatId,
 			path,
 			page
 		});
@@ -1071,8 +1102,7 @@
 	export const openFeatureTab = (
 		kind: 'artifacts' | 'preview' | 'voice' | 'comments' | 'chat',
 		inSplit = false,
-		text?: string,
-		files?: any[]
+		draft?: ReturnType<typeof getEmbeddedDraft>
 	) => {
 		if (!availableViews.some((view) => view.kind === kind && view.available)) return;
 		if (kind === 'artifacts') return openArtifacts(undefined, mainChatTabId, inSplit);
@@ -1082,7 +1112,7 @@
 			if (!viewReady || !viewEntry) return false;
 			const id = uuidv4();
 			if (mainTabFolder?.canEdit) {
-				viewEntry.transient[`chat:${id}`] = { embeddedDraft: getEmbeddedDraft(text, files) };
+				viewEntry.transient[`chat:${id}`] = { embeddedDraft: draft ?? getEmbeddedDraft() };
 			}
 			let chatNumber = 1;
 			while (tabs.tabs.some((tab) => tab.kind === 'chat' && tab.chatNumber === chatNumber))
@@ -1153,6 +1183,7 @@
 		)
 			return null;
 		if (!internal && event.target.closest('[data-composer-id]')) return null;
+		if (event.target.closest('[role="separator"]')?.parentElement === paneCanvas) return null;
 		const group = event.target.closest<HTMLElement>('[data-panel-group]');
 		const panel = event.target.closest('#controls-container');
 		const main = !group && !panel;
@@ -1330,20 +1361,25 @@
 		resizingSplit = null;
 		isDragging = false;
 	};
-	const openNewTerminalTab = () => {
-		if (!selectedConnection) return askForMachine(openNewTerminalTab);
+	const nextTerminalNumber = () => {
 		let terminalNumber = 1;
 		while (
 			tabs.tabs.some((tab) => tab.kind === 'terminal' && tab.terminalNumber === terminalNumber)
 		) {
 			terminalNumber++;
 		}
+		return terminalNumber;
+	};
+	const openNewTerminalTab = (initialCommand?: string) => {
+		if (!selectedConnection) return askForMachine(() => openNewTerminalTab(initialCommand));
+		const terminalNumber = nextTerminalNumber();
 		const id = uuidv4();
 		openPanel({
 			id,
 			kind: 'terminal',
 			label: `${$i18n.t('Terminal')} ${terminalNumber}`,
 			terminalNumber,
+			initialCommand,
 			machineId: selectedConnection.selector,
 			target: { ...selectedConnection }
 		});
@@ -1413,6 +1449,42 @@
 		});
 		if (viewEntry && viewReady) startSession(viewEntry, tabs.tabs.find((tab) => tab.id === id)!);
 	};
+	/** Shows a browser, terminal or desktop that a model opened on a machine, beside its chat. */
+	export const openSessionTab: NonNullable<AppLayoutContext['openSessionTab']> = ({
+		kind,
+		machineId,
+		sessionId,
+		url,
+		chatId: sourceChatId
+	}) => {
+		if (!viewReady) return;
+		const terminalNumber = kind === 'terminal' ? nextTerminalNumber() : undefined;
+		const tab: Tab = {
+			id: `${kind}:${sessionId}`,
+			kind,
+			label:
+				kind === 'terminal'
+					? `${$i18n.t('Terminal')} ${terminalNumber}`
+					: $i18n.t(kind === 'browser' ? 'Browser' : 'Desktop'),
+			terminalNumber,
+			path: url,
+			machineId,
+			sessionId,
+			chatId: sourceChatId === panelChatId ? undefined : sourceChatId
+		};
+		const target = resolveTabConnection(tab);
+		if (!target) return;
+		if (kind === 'desktop') tab.id = JSON.stringify(['desktop', target.baseUrl]);
+		const existing = tabs.tabs.find((item) =>
+			sessionId ? item.sessionId === sessionId : item.id === tab.id
+		);
+		const chatTab = tabs.tabs.find((item) => item.kind === 'chat' && item.chatId === sourceChatId);
+		if (chatTab && !visibleTabIds.has(chatTab.id)) {
+			// The user is looking at something else: add the tab without switching to it.
+			if (!existing) tabs = activateTab(openTab(tabs, tab), tabs.activeId);
+		} else if (existing) selectTab(existing.id);
+		else openPanel(tab, true, chatTab?.id);
+	};
 	const closeTab = async (id: string) => {
 		if (id === mainChatTabId) return;
 		if (closingTabIds.has(id)) return;
@@ -1459,6 +1531,8 @@
 				delete fileContexts[id];
 				delete chatStreamingStates[id];
 				delete chatTitleEditors[id];
+				delete pageTabActions[id];
+				delete pageTitleEditors[id];
 				delete chatTabActions[id];
 				delete chatTabBarActions[id];
 				delete artifactSelections[id];
@@ -1704,14 +1778,11 @@
 					: undefined))
 			: undefined;
 	$: showPreviewTab = !!$embed && ($embed.chatId === chatId || !!embedSourceTab);
+	// New chats, notes and canvases are saved in the current folder.
+	$: canCreate = canOpenChat && (!mainTabFolder || !!mainTabFolder.canEdit);
 	$: availableViews = [
 		{ kind: 'files', label: $i18n.t('Files'), available: showFilesTab },
-		{
-			kind: 'chat',
-			label: $i18n.t('New Chat'),
-			// A new chat here is saved into the folder, which a read-only folder refuses
-			available: canOpenChat && (!mainTabFolder || !!mainTabFolder.canEdit)
-		},
+		{ kind: 'chat', label: $i18n.t('New Chat'), available: canCreate },
 		{ kind: 'artifacts', label: $i18n.t('Artifacts'), available: showArtifactsTab },
 		{ kind: 'preview', label: $i18n.t('Preview'), available: showPreviewTab },
 		{ kind: 'voice', label: $i18n.t('Voice'), available: !!bridge && $voiceCall },
@@ -1784,6 +1855,12 @@
 			case Shortcut.NEW_CHAT_TAB:
 				if (canOpenChat) action = () => openFeatureTab('chat');
 				break;
+			case Shortcut.NEW_NOTE:
+				if (viewReady && !chatLoading && canCreate && $canUseNotes) action = openNewNote;
+				break;
+			case Shortcut.NEW_CANVAS:
+				if (viewReady && !chatLoading && canCreate && $canUseCanvas) action = openNewCanvas;
+				break;
 			case Shortcut.OPEN_COMMENTS:
 				if (showCommentsTab) action = () => openFeatureTab('comments');
 				break;
@@ -1829,10 +1906,12 @@
 		action();
 	};
 
-	const isMachineReachable = (machineId: string) => {
+	const isMachineReachable = (machineId: string, sourceChatId?: string) => {
 		if (!$config?.features?.enable_tool_servers) return false;
 		const system = ($machines ?? []).find((machine) => !!machineId && machine.id === machineId);
-		return !!system && !(chatContextNeedsSavedChat(system) && !isSavedChatId(chatId));
+		return (
+			!!system && !(chatContextNeedsSavedChat(system) && !isSavedChatId(sourceChatId ?? chatId))
+		);
 	};
 	$: selectedConnection =
 		supportsMachineFiles && isMounted
@@ -1953,14 +2032,20 @@
 	$: if (viewReady && $showFileNav) {
 		const request = $showFileNav;
 		showFileNav.set(null);
-		if (request.chatId === chatId) openFiles(request.machineId, request.directory, true);
+		if (request.chatId === chatId && isMachineReachable(request.machineId)) {
+			const target = resolveMachineTarget(request.machineId, $machines ?? [], localStorage.token, {
+				chatId: panelChatId,
+				modelId
+			});
+			if (target) openFiles(target, request.directory, true);
+		}
 	}
-	$: if (viewReady && $showFileNavPath && supportsMachineFiles && $selectedMachineId) {
+	$: if (viewReady && $showFileNavPath && selectedConnection) {
 		const request = $showFileNavPath;
 		showFileNavPath.set(null);
 		openFile(
 			typeof request === 'string' ? request : request.path,
-			$selectedMachineId,
+			selectedConnection,
 			typeof request === 'string' ? null : request.page
 		);
 	}
@@ -1973,7 +2058,10 @@
 				to &&
 				(location.pathname !== to.url.pathname ||
 					tabs.tabs.some(
-						(tab) => tab.id === tabs.activeId && tab.id !== mainChatTabId && tab.kind === 'chat'
+						(tab) =>
+							tab.id === tabs.activeId &&
+							tab.id !== mainChatTabId &&
+							(tab.kind === 'chat' || tab.kind === 'page')
 					))
 			) {
 				// A folder's chats are tabs, opened again by the route.
@@ -2007,7 +2095,11 @@
 	};
 
 	onMount(() => {
-		if (appLayout) appLayout.openPageTab = openPageTab;
+		if (appLayout) {
+			appLayout.openPageTab = openPageTab;
+			appLayout.openSessionTab = openSessionTab;
+			appLayout.runInTerminal = openNewTerminalTab;
+		}
 		const unregisterCapture = registerChatViewCapture(captureView);
 		const unsubscribeViews = chatViewChanges.subscribe(() => {
 			if (!viewEntry || !viewReady) return;
@@ -2017,6 +2109,7 @@
 		});
 		document.addEventListener('keydown', handleWorkspaceShortcut, true);
 		const unsubscribeVisibility = showTabs.subscribe((visible) => {
+			if ($mobile && visible && $showSidebar) showSidebar.set(false);
 			if (!isLargeScreen && !visible && panelTarget) releasePanel(panelTarget);
 		});
 		const mediaQuery = window.matchMedia('(min-width: 768px)');
@@ -2038,6 +2131,8 @@
 
 		return () => {
 			if (appLayout?.openPageTab === openPageTab) delete appLayout.openPageTab;
+			if (appLayout?.openSessionTab === openSessionTab) delete appLayout.openSessionTab;
+			if (appLayout?.runInTerminal === openNewTerminalTab) delete appLayout.runInTerminal;
 			unregisterCapture();
 			unsubscribeViews();
 			document.removeEventListener('keydown', handleWorkspaceShortcut, true);
@@ -2093,7 +2188,7 @@
 							: active.href
 						: null;
 		// Settings keeps its own address while it is open over the page.
-		if (href && !get(page).state.settings) {
+		if (href && canChangeUrl(href) && !get(page).state.settings) {
 			const url = new URL(href, location.origin);
 			if (active?.id === mainChatTabId && !isSavedChatId(chatId)) {
 				// delete() re-encodes the other parameters even when it removes nothing.
@@ -2137,16 +2232,18 @@
 	<!-- LICENSE covers this Open WebUI browser-title identifier.
 	Do not alter, remove, obscure, or replace it except as LICENSE permits:
 	https://docs.openwebui.com/license. -->
-	<title
-		>{activeTab?.kind === 'page' ||
-		(activeTab?.kind === 'chat' &&
-			activeTab.id !== mainChatTabId &&
-			$settings.showChatTitleInTab !== false)
-			? `${activeTab.label} / ${$WEBUI_NAME}`
-			: $settings.showChatTitleInTab !== false && chatId && title
-				? `${title.length > 30 ? `${title.slice(0, 30)}...` : title} / ${$WEBUI_NAME}`
-				: $WEBUI_NAME}</title
-	>
+	{#if !$showSettings}
+		<title
+			>{activeTab?.kind === 'page' ||
+			(activeTab?.kind === 'chat' &&
+				activeTab.id !== mainChatTabId &&
+				$settings.showChatTitleInTab !== false)
+				? `${activeTab.label} / ${$WEBUI_NAME}`
+				: $settings.showChatTitleInTab !== false && chatId && title
+					? `${title.length > 30 ? `${title.slice(0, 30)}...` : title} / ${$WEBUI_NAME}`
+					: $WEBUI_NAME}</title
+		>
+	{/if}
 </svelte:head>
 
 <svelte:window
@@ -2189,7 +2286,7 @@
 		onclose={() => {
 			voiceNoteDestination = null;
 		}}
-		onsaved={(path) => openFile(path, target.target.selector)}
+		onsaved={(path) => openFile(path, target.target)}
 	/>
 {/if}
 
@@ -2201,7 +2298,7 @@
 			onclose={() => {
 				showQuickOpen = false;
 			}}
-			onselect={(path) => openFile(path, selectedConnection!.selector)}
+			onselect={(path) => openFile(path)}
 		/>
 	{/key}
 {/if}
@@ -2357,6 +2454,8 @@
 				{:else if tab.kind === 'page' && tab.href}
 					<Page
 						bind:this={pageViews[tab.id]}
+						bind:actions={pageTabActions[tab.id]}
+						bind:titleEditor={pageTitleEditors[tab.id]}
 						href={tab.href}
 						active={visibleTabIds.has(tab.id)}
 						onNavigate={(href, replace) => navigatePageTab(tab.id, href, !replace)}
@@ -2374,6 +2473,7 @@
 						{stopResponse}
 						{modelId}
 						chatId={chatId ?? ''}
+						{chatStreaming}
 						{eventTarget}
 						on:close={() => closeTab(tab.id)}
 					/>
@@ -2429,6 +2529,7 @@
 						bind:tabBarActions={chatTabBarActions[tab.id]}
 						artifacts={getChatArtifacts(tab.id)}
 						onOpenArtifacts={(code) => openArtifacts(code, tab.id)}
+						onOpenMachinePath={openMachinePath}
 						initialView={chatView.transient[`chat:${tab.id}`]}
 						chatId={tab.chatId ?? ''}
 						onChatUpdate={(chat) =>
@@ -2512,8 +2613,11 @@
 									bind:this={terminalViews[tab.id]}
 									target={target!}
 									sessionId={tab.sessionId}
+									initialCommand={tab.initialCommand}
 									active={panelVisible && visibleTabIds.has(tab.id)}
 									overlay={isDragging}
+									onCommandSent={() =>
+										updateViewTab(chatView, tab.id, { initialCommand: undefined })}
 									onTitleChange={(title, process) => {
 										if (chatView !== viewEntry) return;
 										terminalTitles[tab.sessionId!] = title.trim();
@@ -2532,7 +2636,6 @@
 									sessionId={tab.sessionId}
 									active={panelVisible && visibleTabIds.has(tab.id)}
 									overlay={isDragging}
-									onOpenBrowser={(url) => openBrowser(undefined, tab.machineId, undefined, url)}
 									onNavigate={(path, label) => updateViewTab(chatView, tab.id, { path, label })}
 									onUnavailable={(message, status) => {
 										if (chatView === viewEntry)
@@ -2580,9 +2683,8 @@
 						chatId={chatView.chatId}
 						directory={tab.directory ?? '.'}
 						active={panelVisible && visibleTabIds.has(tab.id)}
-						onOpenFile={(path) => openFile(path, tab.machineId!, null, target.context.modelId)}
-						onOpenDirectory={(path) =>
-							openFiles(tab.machineId, path, false, target.context.modelId)}
+						onOpenFile={(path) => openFile(path, target)}
+						onOpenDirectory={(path) => openFiles(target, path)}
 						{onDraftPrompt}
 					/>
 				{:else if (tab.kind === 'files' || tab.kind === 'file') && tab.machineId}
@@ -2637,13 +2739,11 @@
 										active={panelVisible && visibleTabIds.has(tab.id)}
 										manageFileRequests={false}
 										showTerminalDock={tab.kind === 'files'}
-										onOpenFile={(path, page) =>
-											openFile(path, tab.machineId!, page, fileTarget?.context.modelId)}
-										onBrowseDirectory={(path) =>
-											openFiles(tab.machineId, path, false, fileTarget?.context.modelId)}
+										onOpenFile={(path, page) => openFile(path, fileTarget, page)}
+										onBrowseDirectory={(path) => openFiles(fileTarget, path)}
 										{onAskFile}
 										overlay={isDragging}
-										chatId={chatView.chatId}
+										chatId={tab.chatId ?? chatView.chatId}
 										bind:machineContext={fileContexts[tab.id]}
 									/>
 								{/await}
@@ -2663,10 +2763,8 @@
 									tab.path ??
 									'.'}
 								active={panelVisible && visibleTabIds.has(tab.id)}
-								onOpenFile={(path) =>
-									openFile(path, tab.machineId!, null, fileTarget?.context.modelId)}
-								onOpenDirectory={(path) =>
-									openFiles(tab.machineId, path, false, fileTarget?.context.modelId)}
+								onOpenFile={(path) => openFile(path, fileTarget)}
+								onOpenDirectory={(path) => openFiles(fileTarget, path)}
 								onOpenTab={(root) => openGit(tab.machineId!, root, fileTarget?.context.modelId)}
 								{onDraftPrompt}
 							/>
@@ -2724,7 +2822,7 @@
 							? mainTabFolder
 								? undefined
 								: tabTitleEditor
-							: chatTitleEditors[tab.id]}
+							: (chatTitleEditors[tab.id] ?? pageTitleEditors[tab.id])}
 					{@const PageIcon =
 						tab.kind === 'page' ? pageIcons[tab.href?.split(/[/?#]/)[1] ?? ''] : null}
 					<div
@@ -2753,6 +2851,7 @@
 							class="flex h-full items-center gap-1.5 min-w-0"
 							on:dblclick={() => {
 								if (tab.kind === 'chat') void chatViews[tab.id]?.startRename();
+								if (tab.kind === 'page') pageViews[tab.id]?.startRename();
 								if (tab.id !== mainChatTabId) return;
 								if (mainTabFolder) void startFolderRename();
 								else if (!mainTabTeam) onRenameMainTab?.();
@@ -2835,8 +2934,9 @@
 								/>
 							{/if}
 							{@render tabActions?.()}
-						{:else if !titleEditor}{#if chatTabActions[tab.id]}<span class="-me-1 flex"
-									>{@render chatTabActions[tab.id]?.()}</span
+						{:else if !titleEditor}{#if chatTabActions[tab.id] ?? pageTabActions[tab.id]}<span
+									class="-me-1 flex"
+									>{@render (chatTabActions[tab.id] ?? pageTabActions[tab.id])?.()}</span
 								>{/if}<button
 								type="button"
 								class="flex items-center justify-center {($settings?.highContrastMode ?? false)
@@ -2867,7 +2967,7 @@
 					<div slot="content">
 						<DropdownMenu className="min-w-56">
 							{#if showFilesTab || canSelectMachine}
-								<button on:click={() => openFiles($selectedMachineId, undefined, true)}
+								<button on:click={() => openFiles(selectedConnection, undefined, true)}
 									><Icon name="folder" size={14} /><span class="flex-1 text-start"
 										>{$i18n.t('Files')}</span
 									><HotkeyHint name="openFiles" className="ms-auto" /></button
@@ -2887,18 +2987,11 @@
 										>{$i18n.t('New File')}</span
 									><HotkeyHint name="newFile" className="ms-auto" /></button
 								>{/if}
-							{#if supportsMachine || canSelectMachine}<button on:click={openNewTerminalTab}
+							{#if supportsMachine || canSelectMachine}<button on:click={() => openNewTerminalTab()}
 									><Icon name="terminal" size={14} /><span class="flex-1 text-start"
 										>{$i18n.t('New Terminal')}</span
 									><HotkeyHint name="newTerminal" className="ms-auto" /></button
 								>{/if}
-							{#if canVoiceNote || canSelectMachine}
-								<button on:click={openVoiceNote}>
-									<Icon name="microphone" size={14} />
-									<span class="flex-1 text-start">{$i18n.t('Voice Note')}</span>
-									<HotkeyHint name="voiceNote" className="ms-auto" />
-								</button>
-							{/if}
 							{#if supportsBrowser || canSelectMachine}<button on:click={() => openBrowser()}
 									><Icon name="browser" size={14} /><span class="flex-1 text-start"
 										>{$i18n.t('Browser')}</span
@@ -2909,6 +3002,13 @@
 										>{$i18n.t('Desktop')}</span
 									><HotkeyHint name="openDesktop" className="ms-auto" /></button
 								>{/if}
+							{#if canVoiceNote || canSelectMachine}
+								<button on:click={openVoiceNote}>
+									<Icon name="microphone" size={14} />
+									<span class="flex-1 text-start">{$i18n.t('Voice Note')}</span>
+									<HotkeyHint name="voiceNote" className="ms-auto" />
+								</button>
+							{/if}
 							{#each newTabViews.filter((view) => view.kind !== 'artifacts') as view}
 								<button
 									on:click={() =>
@@ -2927,6 +3027,24 @@
 										<HotkeyHint name="openComments" className="ms-auto" />
 									{/if}
 								</button>
+								{#if view.kind === 'chat'}
+									{#if $canUseNotes}
+										<button on:click={openNewNote}>
+											<NotesIcon className="size-3.5 shrink-0" />
+											<span class="flex-1 text-start">{$i18n.t('New Note')}</span>
+											<HotkeyHint name="newNote" className="ms-auto" />
+										</button>
+									{/if}
+									{#if $canUseCanvas}
+										<button on:click={openNewCanvas}>
+											<CanvasIcon className="size-3.5 shrink-0" />
+											<span class="flex-1 text-start"
+												>{$i18n.t('settings.personal.shortcuts.newCanvas.label')}</span
+											>
+											<HotkeyHint name="newCanvas" className="ms-auto" />
+										</button>
+									{/if}
+								{/if}
 							{/each}
 							{#if groupChatOverview(group) ? Object.keys(groupChatOverview(group)?.history?.messages ?? {}).length > 0 : hasMessages}
 								<button on:click={() => openOverview(groupChatTabId(group))}>

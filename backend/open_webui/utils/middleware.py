@@ -17,7 +17,6 @@ from typing import Any, Optional
 from urllib.parse import unquote
 from uuid import uuid4
 
-from aiocache import cached
 from fastapi import HTTPException, Request
 from fastapi.responses import HTMLResponse, JSONResponse
 from open_webui.utils.machines import is_machine_ref, machine_id_of, strip_machine_prefix
@@ -97,6 +96,7 @@ from open_webui.utils.context_compaction import (
     split_messages,
 )
 from open_webui.utils.files import (
+    FILE_CONTENT_URL_PATTERN,
     convert_markdown_base64_images,
     get_file_url_from_base64,
     get_image_base64_from_url,
@@ -619,7 +619,7 @@ def get_response_completion_event_data(event: dict) -> dict:
     }
 
 
-# The key in source_ids for the last paragraph numbers. No source has it: an empty id becomes 'N/A'
+# The key in source_ids for each document's paragraph numbers. No source has it: an empty id becomes 'N/A'
 PARAGRAPH_IDS_KEY = ''
 
 
@@ -629,8 +629,8 @@ def get_citation_ids(source: dict, source_ids: dict) -> list[int]:
 
     source_ids holds the numbers the chat has used so far, so a document keeps its
     number across turns and a new one takes the next. A number saved earlier wins:
-    it is the one the model was shown. It also holds the last paragraph number used
-    for each citation, so a paragraph number is never given twice in a chat.
+    it is the one the model was shown. It also holds the paragraph numbers each
+    document was given, so a paragraph number is never given to two different paragraphs in a chat.
     """
     saved_ids = source.get('citation_ids')
     saved_ids = saved_ids if isinstance(saved_ids, list) else []
@@ -645,11 +645,17 @@ def get_citation_ids(source: dict, source_ids: dict) -> list[int]:
         citation_ids.append(source_ids[source_id])
     source['citation_ids'] = citation_ids
 
-    last_paragraphs = source_ids.setdefault(PARAGRAPH_IDS_KEY, {})
-    for citation_id, doc_paragraphs in zip(citation_ids, source.get('paragraphs') or []):
-        for paragraph in doc_paragraphs or []:
-            if isinstance(paragraph, dict) and type(paragraph.get('id')) is int:
-                last_paragraphs[citation_id] = max(last_paragraphs.get(citation_id, 0), paragraph['id'])
+    numbered_docs = source_ids.setdefault(PARAGRAPH_IDS_KEY, {})
+    for citation_id, doc, doc_paragraphs in zip(
+        citation_ids, source.get('document', []), source.get('paragraphs') or []
+    ):
+        doc_numbered = [
+            (paragraph['id'], paragraph.get('start'), paragraph.get('end'))
+            for paragraph in doc_paragraphs or []
+            if isinstance(paragraph, dict) and type(paragraph.get('id')) is int
+        ]
+        if doc_numbered and isinstance(doc, str):
+            numbered_docs.setdefault(citation_id, {})[doc] = doc_numbered
     return citation_ids
 
 
@@ -728,6 +734,7 @@ def get_source_paragraphs(
     source_ids says the chat has used. A source with a single paragraph gets none, so it
     is cited as [N]. Each source saves its paragraphs, so a citation like [1#3] can be
     shown from the message later.
+    A document keeps the numbers it was given earlier in the chat while its text is unchanged.
     """
     spans = [
         [split_paragraphs(doc, max_size) if isinstance(doc, str) else [] for doc in source.get('document', [])]
@@ -738,16 +745,25 @@ def get_source_paragraphs(
         for citation_id, doc_spans in zip(source['citation_ids'], source_spans):
             totals[citation_id] = totals.get(citation_id, 0) + len(doc_spans)
 
-    numbers = source_ids.setdefault(PARAGRAPH_IDS_KEY, {}) if source_ids is not None else {}
+    numbered_docs = source_ids.setdefault(PARAGRAPH_IDS_KEY, {}) if source_ids is not None else {}
+    numbers = {
+        citation_id: max((number for doc_numbered in docs.values() for number, _, _ in doc_numbered), default=0)
+        for citation_id, docs in numbered_docs.items()
+    }
     numbered = []
     for source, source_spans in zip(sources, spans):
         source_numbered = []
-        for citation_id, doc_spans in zip(source['citation_ids'], source_spans):
+        for citation_id, doc, doc_spans in zip(source['citation_ids'], source.get('document', []), source_spans):
             doc_numbered = []
-            if totals[citation_id] > 1:
-                for start, end in doc_spans:
-                    numbers[citation_id] = numbers.get(citation_id, 0) + 1
-                    doc_numbered.append((numbers[citation_id], start, end))
+            if totals[citation_id] > 1 and doc_spans:
+                citation_docs = numbered_docs.setdefault(citation_id, {})
+                doc_numbered = citation_docs.get(doc, [])
+                if [(start, end) for _, start, end in doc_numbered] != doc_spans:
+                    doc_numbered = []
+                    for start, end in doc_spans:
+                        numbers[citation_id] = numbers.get(citation_id, 0) + 1
+                        doc_numbered.append((numbers[citation_id], start, end))
+                    citation_docs[doc] = doc_numbered
             source_numbered.append(doc_numbered)
         numbered.append(source_numbered)
 
@@ -1679,7 +1695,7 @@ def add_file_context(messages: list) -> list:
 
     def format_file_tag(file):
         attrs = {'type': file.get('type', 'file'), 'id': file.get('id') or file.get('url')}
-        attrs.update({key: file[key] for key in ('url', 'content_type', 'name') if file.get(key)})
+        attrs.update({key: file[key] for key in ('url', 'path', 'content_type', 'name') if file.get(key)})
         return (
             '<file ' + ' '.join(f'{key}="{html.escape(str(value), quote=True)}"' for key, value in attrs.items()) + '/>'
         )
@@ -2063,6 +2079,7 @@ async def chat_completion_files_handler(
 
 async def convert_url_images_to_base64(form_data, user=None):
     messages = form_data.get('messages', [])
+    image_cache: dict[tuple[str, str], str | None] = {}
 
     for message in messages:
         content = message.get('content')
@@ -2083,12 +2100,23 @@ async def convert_url_images_to_base64(form_data, user=None):
                 image_url = image_url_data
             else:
                 image_url = ''
-            if image_url.startswith('data:image/'):
+            if not image_url or image_url.startswith('data:image/'):
                 new_content.append(item)
                 continue
 
+            if image_url.startswith('http'):
+                cache_key = ('url', image_url)
+            else:
+                file_id_match = FILE_CONTENT_URL_PATTERN.match(image_url)
+                cache_key = ('file', file_id_match.group(1) if file_id_match else image_url)
+
             try:
-                base64_data = await get_image_base64_from_url(image_url, user=user)
+                if cache_key in image_cache:
+                    base64_data = image_cache[cache_key]
+                else:
+                    base64_data = await get_image_base64_from_url(image_url, user=user)
+                    image_cache[cache_key] = base64_data
+
                 if base64_data and isinstance(image_url_data, str):
                     new_content.append({**item, 'image_url': base64_data})
                 elif base64_data:
@@ -2392,10 +2420,10 @@ async def process_chat_payload(request, form_data, user, metadata, model):
     pending_assistant_message = None
     chat = await Chats.get_chat_metadata_by_id(chat_id) if is_saved_chat_id(chat_id) else None
     is_note_chat = bool(chat and (chat.meta or {}).get('internal') is True and (chat.meta or {}).get('type') == 'note')
-    use_builtin_tools = is_note_chat or (
-        bool(metadata.get('session_id'))
-        and metadata.get('params', {}).get('function_calling') != 'legacy'
-        and (model.get('info', {}).get('meta', {}).get('capabilities') or {}).get('builtin_tools', True)
+    model_capabilities = model.get('info', {}).get('meta', {}).get('capabilities') or {}
+    use_builtin_tools = model_capabilities.get('builtin_tools', True) and (
+        is_note_chat
+        or (bool(metadata.get('session_id')) and metadata.get('params', {}).get('function_calling') != 'legacy')
     )
     metadata['include_file_context'] = bool(
         chat and chat.user_id == user.id and payload_tools is None and use_builtin_tools
@@ -3143,11 +3171,9 @@ async def process_chat_payload(request, form_data, user, metadata, model):
             if agents_md:
                 form_data['messages'] = add_machine_agents_md(form_data['messages'], agents_md)
 
-        # Inject builtin tools for native function calling based on enabled features and model capability.
-        # Only inject when the request originates from the UI (identified by session_id).
-        # API callers don't expect hidden tools; they can explicitly request tools via tool_ids.
-        if use_builtin_tools:
-            if model_builtin_tools.get('knowledge', True):
+        # Note chats can request just the note tools even when general built-ins are off.
+        if use_builtin_tools or is_note_chat:
+            if use_builtin_tools and model_builtin_tools.get('knowledge', True):
                 from html import escape
 
                 knowledge_tags = []
@@ -3200,9 +3226,12 @@ async def process_chat_payload(request, form_data, user, metadata, model):
             metadata['tools'] = tools_dict
 
             if metadata.get('params', {}).get('function_calling') != 'legacy':
-                deferred = await apply_tool_search(
-                    form_data, metadata, tools_dict, inlet_filter_tools, extra_params=extra_params
-                )
+                # Keep note tools directly available without adding search_tools and call_tool.
+                deferred = set()
+                if use_builtin_tools or not is_note_chat:
+                    deferred = await apply_tool_search(
+                        form_data, metadata, tools_dict, inlet_filter_tools, extra_params=extra_params
+                    )
 
                 settings = await Config.get_many(
                     'chat.tool_call_labels.enable',
@@ -4101,9 +4130,9 @@ async def background_tasks_handler(ctx):
 
             if is_saved_chat_id(metadata.get('chat_id')):  # Only update titles and tags for saved chats
                 if TASKS.TITLE_GENERATION in tasks:
-                    user_message = get_last_user_message(messages)
-                    if user_message and len(user_message) > 100:
-                        user_message = user_message[:100] + '...'
+                    user_message = replace_skill_mentions_with_labels(get_last_user_message(messages) or '').strip()
+                    if len(user_message) > 100:
+                        user_message = user_message[:100].rstrip() + '...'
 
                     title = None
                     expected_title = None
@@ -4151,16 +4180,13 @@ async def background_tasks_handler(ctx):
                             except Exception as e:
                                 title = ''
 
-                            if not title:
-                                title = expected_title or replace_skill_mentions_with_labels(
-                                    messages[0].get('content', user_message)
+                            if not isinstance(title, str) or not title.strip():
+                                title = expected_title or user_message
+                            updated = None
+                            if title:
+                                updated = await Chats.update_chat_title_by_id(
+                                    metadata['chat_id'], title, expected_title=expected_title
                                 )
-
-                            if expected_title is not None and (not isinstance(title, str) or not title.strip()):
-                                title = expected_title
-                            updated = await Chats.update_chat_title_by_id(
-                                metadata['chat_id'], title, expected_title=expected_title
-                            )
 
                             if updated:
                                 await event_emitter(
@@ -4170,8 +4196,13 @@ async def background_tasks_handler(ctx):
                                     }
                                 )
 
-                    if title == None and len(messages) == 2 and (not messages_map or len(messages_map) <= 2):
-                        title = replace_skill_mentions_with_labels(messages[0].get('content', user_message))
+                    if (
+                        title is None
+                        and user_message
+                        and len(messages) == 2
+                        and (not messages_map or len(messages_map) <= 2)
+                    ):
+                        title = user_message
 
                         await Chats.update_chat_title_by_id(metadata['chat_id'], title)
 

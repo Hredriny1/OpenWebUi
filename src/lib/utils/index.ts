@@ -581,11 +581,12 @@ export const formatMessageTimestamp = (inputDate, locale: string) =>
 		minute: '2-digit'
 	}) ?? '';
 
-// Compact list date: the time today, "Nov 3" this year, "Nov 3, 2024" before.
+// Compact list date: the time today, "Nov 3" this year, "Nov 2024" before.
 export const formatShortDate = (seconds: number, locale: string) => {
 	const date = dayjs(seconds * 1000).locale(locale);
 	if (date.isSame(dayjs(), 'day')) return date.format('LT');
-	return date.format(date.isSame(dayjs(), 'year') ? 'MMM D' : 'll');
+	if (date.isSame(dayjs(), 'year')) return date.format('MMM D');
+	return date.toDate().toLocaleDateString(locale, { month: 'short', year: 'numeric' });
 };
 
 // Hover detail for a short date: "3 days ago · Monday, November 3, 2025, 2:32 PM".
@@ -1100,6 +1101,69 @@ export const removeEmojis = (str: string) => {
 	return str.replace(emojiRegex, '');
 };
 
+const nativeEmojiUrls = new Map<string, string | null>();
+let emojiCanvasContext: CanvasRenderingContext2D | null = null;
+
+// Draws the emoji off-screen with the page font and returns the drawn pixels, cropped
+// to the glyph, as an image URL; null when it comes out as tofu, an outline or split
+// parts. An image rather than live text because browsers place colour emoji text
+// differently at small sizes, so a frame measured here would not fit there.
+export const getNativeEmojiUrl = (emoji: string) => {
+	if (nativeEmojiUrls.has(emoji)) return nativeEmojiUrls.get(emoji);
+
+	if (!emojiCanvasContext) {
+		const canvas = document.createElement('canvas');
+		// Two ems each way at Twemoji's 36px, in device pixels so the image stays sharp.
+		canvas.width = canvas.height = 72 * devicePixelRatio;
+		emojiCanvasContext = canvas.getContext('2d', { willReadFrequently: true });
+		if (!emojiCanvasContext) return null;
+		emojiCanvasContext.font = `${canvas.width / 2}px ${getComputedStyle(document.body).fontFamily}`;
+	}
+
+	const ctx = emojiCanvasContext;
+	const size = ctx.canvas.width;
+
+	ctx.clearRect(0, 0, size, size);
+	// Half an em in from the left, baseline half an em up from the bottom: the glyph fits whole.
+	ctx.fillText(emoji, size / 4, (size * 3) / 4);
+
+	const pixels = ctx.getImageData(0, 0, size, size).data;
+	let coloured = false;
+	let minX = size;
+	let minY = size;
+	let maxX = -1;
+	let maxY = -1;
+	for (let i = 0; i < pixels.length; i += 4) {
+		if (pixels[i + 3] === 0) continue;
+
+		const x = (i / 4) % size;
+		const y = Math.floor(i / 4 / size);
+		minX = Math.min(minX, x);
+		minY = Math.min(minY, y);
+		maxX = Math.max(maxX, x);
+		maxY = Math.max(maxY, y);
+
+		if (pixels[i] !== pixels[i + 1] || pixels[i + 1] !== pixels[i + 2]) coloured = true;
+	}
+
+	let url: string | null = null;
+	if (
+		coloured &&
+		Math.round(ctx.measureText(emoji).width) <= Math.round(ctx.measureText('😀').width)
+	) {
+		const crop = document.createElement('canvas');
+		crop.width = maxX - minX + 1;
+		crop.height = maxY - minY + 1;
+		crop
+			.getContext('2d')
+			?.drawImage(ctx.canvas, minX, minY, crop.width, crop.height, 0, 0, crop.width, crop.height);
+		url = crop.toDataURL();
+	}
+
+	nativeEmojiUrls.set(emoji, url);
+	return url;
+};
+
 export const removeFormattings = (str: string) => {
 	return (
 		str
@@ -1492,7 +1556,7 @@ export const getWeekday = () => {
 	return weekdays[date.getDay()];
 };
 
-/** A message a sub-agent, timer, background process or another chat started a reply with. */
+/** A message a subagent, timer, background process or another chat started a reply with. */
 export const isInternalMessage = (message: any): boolean =>
 	message?.meta?.internal === true &&
 	['subagent', 'timer', 'process', 'message'].includes(message.meta.type);
@@ -2614,12 +2678,13 @@ export function commentLink(
 	return resourceLink(comment.resource_type, comment.resource_id, query);
 }
 
-// The page of a chat, note, task or workspace item, with any extra query.
+// The page of a chat, note, task, canvas or workspace item, with any extra query.
 export function resourceLink(type: string, id: string, query = new URLSearchParams()) {
 	let path = '/';
 	if (type === 'chat') path = `/c/${encodeURIComponent(id)}`;
 	if (type === 'note') path = `/notes/${encodeURIComponent(id)}`;
 	if (type === 'task') path = `/tasks/${encodeURIComponent(id)}`;
+	if (type === 'canvas') path = `/canvases/${encodeURIComponent(id)}`;
 	if (['model', 'skill', 'tool'].includes(type)) {
 		path = `/workspace/${type}s/edit`;
 		query.set('id', id);
@@ -2655,4 +2720,25 @@ export const catalogLogoImage = async (url: string) => {
 	const logoData = `data:${logo.type};base64,${toBase64(new Uint8Array(await logo.arrayBuffer()))}`;
 	const tile = `<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 32 32"><rect width="32" height="32" rx="8" fill="#fff"/><image x="6" y="6" width="20" height="20" href="${logoData}"/></svg>`;
 	return `data:image/svg+xml;base64,${toBase64(new TextEncoder().encode(tile))}`;
+};
+
+export const autoResizeTextarea = (textarea: HTMLTextAreaElement) => {
+	const scrolledAncestors: { element: HTMLElement; top: number }[] = [];
+	let parent = textarea.parentElement;
+	while (parent) {
+		if (parent.scrollTop > 0) {
+			scrolledAncestors.push({ element: parent, top: parent.scrollTop });
+		}
+		parent = parent.parentElement;
+	}
+
+	textarea.style.height = '';
+	const height = textarea.scrollHeight;
+	if (height > 0) {
+		textarea.style.height = `${height}px`;
+	}
+
+	for (const { element, top } of scrolledAncestors) {
+		if (element.scrollTop !== top) element.scrollTop = top;
+	}
 };

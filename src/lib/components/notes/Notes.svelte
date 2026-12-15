@@ -1,8 +1,8 @@
 <script lang="ts">
-	import { withListFocus } from '$lib/utils/listFocus';
+	import { focusIfLost, withListFocus } from '$lib/utils/listFocus';
 	import { getPageContext } from '$lib/utils/page';
 	import type { AppLayoutContext } from '$lib/types';
-	const { goto, tab: pageTab, active } = getPageContext();
+	const { goto, active, url: pageUrl } = getPageContext();
 
 	import WorkspaceAccessModal from '$lib/components/workspace/common/WorkspaceAccessModal.svelte';
 	let accessModal: WorkspaceAccessModal;
@@ -20,12 +20,13 @@
 	dayjs.extend(duration);
 	dayjs.extend(relativeTime);
 
-	import { onMount, getContext } from 'svelte';
+	import { onMount, getContext, tick } from 'svelte';
 
 	const i18n = getContext<typeof import('$lib/i18n').default>('i18n');
 	const appLayout = getContext<AppLayoutContext | undefined>('appLayout');
 
-	import { WEBUI_NAME, config, user, pinnedNotes, mobile, showSidebar } from '$lib/stores';
+	import { WEBUI_NAME, config, user, pinnedNotes, settings } from '$lib/stores';
+	import { WEBUI_API_BASE_URL } from '$lib/constants';
 	import {
 		createNewNote,
 		deleteNoteById,
@@ -34,6 +35,7 @@
 		searchNotes,
 		updateNoteFolderIdById,
 		getNoteTags,
+		getNoteOwners,
 		toggleNotePinnedStatusById,
 		getPinnedNoteList
 	} from '$lib/apis/notes';
@@ -50,17 +52,19 @@
 	import TagIcon from '../icons/Tag.svelte';
 	import { tagDot, type FolderTag } from '$lib/utils/tags';
 	import FileNavIcon from '../chat/FileNav/Icon.svelte';
+	import NoteGraphModal from './NoteGraphModal.svelte';
+	import { noteHref } from './links';
 	import Dropdown from '../common/Dropdown.svelte';
 	import DropdownMenu from '../common/DropdownMenu.svelte';
 	import DropdownSub from '../common/DropdownSub.svelte';
 	import Check from '../icons/Check.svelte';
 	import Plus from '../icons/Plus.svelte';
+	import EllipsisHorizontal from '../icons/EllipsisHorizontal.svelte';
 	import ChevronRight from '../icons/ChevronRight.svelte';
 	import AdjustmentsHorizontal from '../icons/AdjustmentsHorizontal.svelte';
 	import FilesOverlay from '../chat/MessageInput/FilesOverlay.svelte';
 	import XMark from '../icons/XMark.svelte';
 	import Loader from '../common/Loader.svelte';
-	import SidebarIcon from '../icons/Sidebar.svelte';
 	import ChevronDown from '../icons/ChevronDown.svelte';
 	import ChevronUp from '../icons/ChevronUp.svelte';
 
@@ -79,7 +83,8 @@
 	let items = null;
 	let total = null;
 
-	let query = '';
+	// A clicked #tag or a search link opens the list already filtered, e.g. ?query=tag:work.
+	let query = $pageUrl.searchParams.get('query') ?? '';
 	let searchDebounceTimer: ReturnType<typeof setTimeout>;
 	let searchController: AbortController;
 
@@ -118,6 +123,27 @@
 			? selectedTags.filter((tag) => tag !== id)
 			: [...selectedTags, id];
 	};
+
+	let selectedOwners: string[] = [];
+	let ownerOptions: { id: string; name: string }[] = [];
+	let ownerQuery = '';
+
+	// Notes shared with you are never your own.
+	$: ownerFilterOptions = ownerOptions.filter(
+		(owner) =>
+			(viewOption !== 'shared' || owner.id !== $user?.id) &&
+			owner.name.toLowerCase().includes(ownerQuery.trim().toLowerCase())
+	);
+
+	const loadOwnerOptions = async () => {
+		ownerOptions = await getNoteOwners(localStorage.token, permission).catch(() => ownerOptions);
+	};
+	const toggleOwner = (id: string) => {
+		selectedOwners = selectedOwners.includes(id)
+			? selectedOwners.filter((owner) => owner !== id)
+			: [...selectedOwners, id];
+	};
+
 	const tagsChanged = async () => {
 		await Promise.all([getItemsPage(true), loadTagOptions()]);
 	};
@@ -131,6 +157,7 @@
 	let containerElement: HTMLDivElement;
 	let searchInputElement: HTMLInputElement;
 	let filterDropdown: Dropdown;
+	let filterButton: HTMLButtonElement;
 
 	const downloadHandler = async (type) => {
 		// Fetch the full note since the list response may not contain full content
@@ -237,6 +264,7 @@
 	const init = async () => {
 		reset();
 		loadTagOptions();
+		loadOwnerOptions();
 		await getItemsPage();
 	};
 
@@ -258,7 +286,8 @@
 		sortDirection !== undefined &&
 		permission !== undefined &&
 		viewOption !== undefined &&
-		selectedTags !== undefined
+		selectedTags !== undefined &&
+		selectedOwners !== undefined
 	) {
 		init();
 	}
@@ -271,14 +300,21 @@
 			? `/notes/${note.id}?page=${encodeURIComponent(note.data.page_id)}&search=${encodeURIComponent(query)}`
 			: `/notes/${note.id}`;
 
-	$: filterCount = (viewOption ? 1 : 0) + (permission ? 1 : 0) + (selectedTags.length ? 1 : 0);
+	$: filterCount =
+		(viewOption ? 1 : 0) +
+		(permission ? 1 : 0) +
+		(selectedTags.length ? 1 : 0) +
+		(selectedOwners.length ? 1 : 0);
 
 	const setViewOption = (value: string | null) => {
 		viewOption = value;
 		if (value) localStorage.noteViewOption = value;
 		else delete localStorage.noteViewOption;
-		// The access filter only applies to notes others can share with you.
-		if (value === 'created') permission = null;
+		// The access and owner filters only apply to notes others can share with you.
+		if (value === 'created') {
+			permission = null;
+			selectedOwners = [];
+		}
 	};
 
 	const setDisplayOption = (value: string | null) => {
@@ -289,10 +325,20 @@
 
 	const newNoteHandler = async () => {
 		const res = await createNoteHandler(dayjs().locale($i18n.language).format('YYYY-MM-DD'));
-		if (res) goto(`/notes/${res.id}`);
+		// A new note opens in its own tab, like opening one from the list; the list stays put.
+		if (res) open(`/notes/${res.id}`);
 	};
 
+	let showGraph = false;
+
 	const menuLabel = 'px-2 pt-1.5 pb-0.5 text-xs text-base-400 dark:text-base-500';
+	const subRow =
+		'flex h-[1.6875rem] w-full cursor-pointer select-none items-center gap-2 rounded-xl px-2 text-start text-[0.8125rem] outline-hidden';
+	const viewOptions = [
+		[null, 'All'],
+		['created', 'Created by you'],
+		['shared', 'Shared with you']
+	] as const;
 	const iconButton =
 		'relative flex size-6.5 shrink-0 items-center justify-center rounded-full border border-base-100 bg-base-50/60 text-base-500 transition-colors hover:bg-base-100 hover:text-base-900 aria-expanded:bg-base-100 aria-expanded:text-base-900 dark:border-base-850 dark:bg-base-850/50 dark:text-base-400 dark:hover:bg-base-850 dark:hover:text-base-0 dark:aria-expanded:bg-base-850 dark:aria-expanded:text-base-0';
 
@@ -322,6 +368,7 @@
 					pageNumber,
 					sortKey ? sortDirection : null,
 					selectedTags,
+					selectedOwners,
 					signal
 				)
 			)
@@ -386,6 +433,7 @@
 
 	// Same single-key shortcuts as the folder view: / searches, F opens the filter.
 	const shortcuts = (event: KeyboardEvent) => {
+		if ($settings?.keyboardShortcuts === false) return;
 		if (event.defaultPrevented || event.metaKey || event.ctrlKey || event.altKey) return;
 		if (!$active || !containerElement?.offsetParent) return;
 		const target = event.target as HTMLElement | null;
@@ -407,10 +455,12 @@
 		setViewOption(null);
 		permission = null;
 		selectedTags = [];
+		selectedOwners = [];
 		if (search && query) {
 			query = '';
 			handleSearchInput();
 		}
+		tick().then(() => focusIfLost(filterButton));
 	};
 
 	const setSortKey = (key: string) => {
@@ -550,7 +600,10 @@
 			type="button"
 			class="flex h-full w-6 shrink-0 items-center justify-center border-s border-base-100 text-base-400 transition-colors hover:bg-base-100 hover:text-base-700 dark:border-base-850 dark:hover:bg-base-800 dark:hover:text-base-200"
 			aria-label={$i18n.t('Remove filter')}
-			on:click={onClear}><XMark className="size-3" /></button
+			on:click={() => {
+				onClear();
+				tick().then(() => focusIfLost(filterButton));
+			}}><XMark className="size-3" /></button
 		>
 	</div>
 {/snippet}
@@ -561,6 +614,8 @@
 <PageTitle title={$i18n.t('Notes') + ' / ' + $WEBUI_NAME} />
 
 <FilesOverlay show={dragged} />
+
+<NoteGraphModal bind:show={showGraph} onOpen={(target) => open(noteHref(target))} />
 
 <div id="notes-container" bind:this={containerElement} class="w-full min-h-full h-full">
 	{#if loaded && items !== null && total !== null}
@@ -598,30 +653,18 @@
 			</div>
 		</DeleteConfirmDialog>
 
-		<div class="space-y-1">
-			<div class="flex h-8 items-center gap-1">
-				{#if $mobile && !pageTab}
-					<div class="{$showSidebar ? 'md:hidden' : ''} flex flex-none items-center">
-						<Tooltip
-							content={$showSidebar ? $i18n.t('Close Sidebar') : $i18n.t('Open Sidebar')}
-							interactive={true}
-						>
-							<button
-								id="sidebar-toggle-button"
-								class="cursor-pointer flex rounded-lg hover:bg-base-100 dark:hover:bg-base-850 transition"
-								aria-label={$showSidebar ? $i18n.t('Close Sidebar') : $i18n.t('Open Sidebar')}
-								on:click={() => {
-									showSidebar.set(!$showSidebar);
-								}}
-							>
-								<div class="self-center p-1.5">
-									<SidebarIcon className="size-4" />
-								</div>
-							</button>
-						</Tooltip>
-					</div>
-				{/if}
-
+		<!-- The same row as the Workspace lists and Canvas, under the Library tab row. -->
+		<div class="space-y-0">
+			<div class="flex h-8 w-full items-center gap-2 pb-1">
+				<div class="sr-only" aria-live="polite" aria-atomic="true">
+					{#if (query || filterCount) && total !== null}
+						{total === 0
+							? $i18n.t('No notes found')
+							: total === 1
+								? $i18n.t('1 item')
+								: $i18n.t('{{count}} items', { count: total })}
+					{/if}
+				</div>
 				<label
 					class="flex h-full min-w-0 flex-1 items-center gap-2 px-1 text-base-400 dark:text-base-500"
 				>
@@ -662,6 +705,7 @@
 				<div class="flex shrink-0 items-center gap-1">
 					<Dropdown bind:this={filterDropdown} align="end">
 						<button
+							bind:this={filterButton}
 							type="button"
 							class="{iconButton} {filterCount ? 'text-base-800 dark:text-base-100' : ''}"
 							aria-label={$i18n.t('Filter')}
@@ -679,46 +723,121 @@
 						</button>
 
 						<DropdownMenu slot="content" className="w-48">
-							<div class={menuLabel}>{$i18n.t('Show')}</div>
-							{#each [[null, 'All'], ['created', 'Created by you'], ['shared', 'Shared with you']] as const as [value, label]}
-								<button
-									type="button"
-									role="menuitemradio"
-									aria-checked={viewOption === value}
-									on:click={() => setViewOption(value)}
-								>
-									<span class="flex-1 text-start">{$i18n.t(label)}</span>
-									{#if viewOption === value}<Check className="size-3! shrink-0" />{/if}
+							<DropdownSub contentClass="select-none z-50" maxWidth={320} sideOffset={6}>
+								<button slot="trigger" type="button" class={subRow}>
+									<span class="text-base-500 dark:text-base-400"
+										><FileNavIcon name="eye" size={14} /></span
+									>
+									<span class="min-w-0 flex-1 truncate text-start">{$i18n.t('Show')}</span>
+									<span class="max-w-24 truncate text-base-500 dark:text-base-400"
+										>{$i18n.t(
+											viewOptions.find(([value]) => value === viewOption)?.[1] ?? 'All'
+										)}</span
+									>
+									<ChevronRight className="size-3.5 shrink-0 text-base-400 rtl:rotate-180" />
 								</button>
-							{/each}
-
-							{#if [null, 'shared'].includes(viewOption)}
-								<hr class="border-base-50/30 dark:border-base-800/30" />
-								<div class={menuLabel}>{$i18n.t('Access')}</div>
-								{#each [[null, 'Write'], ['read_only', 'Read Only']] as const as [value, label]}
+								{#each viewOptions as [value, label]}
 									<button
 										type="button"
 										role="menuitemradio"
-										aria-checked={permission === value}
-										on:click={() => (permission = value)}
+										aria-checked={viewOption === value}
+										on:click={() => setViewOption(value)}
 									>
 										<span class="flex-1 text-start">{$i18n.t(label)}</span>
-										{#if permission === value}<Check className="size-3! shrink-0" />{/if}
+										{#if viewOption === value}<Check className="size-3! shrink-0" />{/if}
 									</button>
 								{/each}
+							</DropdownSub>
+
+							{#if [null, 'shared'].includes(viewOption)}
+								<DropdownSub contentClass="select-none z-50" maxWidth={320} sideOffset={6}>
+									<button slot="trigger" type="button" class={subRow}>
+										<span class="text-base-500 dark:text-base-400"
+											><FileNavIcon name="lock" size={14} /></span
+										>
+										<span class="min-w-0 flex-1 truncate text-start">{$i18n.t('Access')}</span>
+										<span class="max-w-24 truncate text-base-500 dark:text-base-400"
+											>{$i18n.t(permission === 'read_only' ? 'Read Only' : 'Write')}</span
+										>
+										<ChevronRight className="size-3.5 shrink-0 text-base-400 rtl:rotate-180" />
+									</button>
+									{#each [[null, 'Write'], ['read_only', 'Read Only']] as const as [value, label]}
+										<button
+											type="button"
+											role="menuitemradio"
+											aria-checked={permission === value}
+											on:click={() => (permission = value)}
+										>
+											<span class="flex-1 text-start">{$i18n.t(label)}</span>
+											{#if permission === value}<Check className="size-3! shrink-0" />{/if}
+										</button>
+									{/each}
+								</DropdownSub>
 							{/if}
 
-							<hr class="border-base-50/30 dark:border-base-800/30" />
+							{#if viewOption !== 'created'}
+								<DropdownSub
+									contentClass="select-none z-50 max-h-80 overflow-y-auto"
+									maxWidth={224}
+									sideOffset={6}
+								>
+									<button slot="trigger" type="button" class={subRow}>
+										<span class="text-base-500 dark:text-base-400"
+											><FileNavIcon name="user" size={14} /></span
+										>
+										<span class="min-w-0 flex-1 truncate text-start">{$i18n.t('Owner')}</span>
+										{#if selectedOwners.length}<span class="text-xs tabular-nums text-base-400"
+												>{selectedOwners.length}</span
+											>{/if}
+										<ChevronRight className="size-3.5 shrink-0 text-base-400 rtl:rotate-180" />
+									</button>
+
+									<div class="flex h-[1.6875rem] items-center gap-2 px-2">
+										<FileNavIcon
+											name="search"
+											size={12}
+											class="shrink-0 text-base-400 dark:text-base-500"
+										/>
+										<input
+											class="min-w-0 flex-1 bg-transparent text-[0.8125rem] outline-none placeholder:text-base-400 dark:placeholder:text-base-500"
+											aria-label={$i18n.t('Find users')}
+											placeholder={$i18n.t('Find users…')}
+											bind:value={ownerQuery}
+										/>
+									</div>
+									{#each ownerFilterOptions as owner (owner.id)}
+										<button
+											type="button"
+											role="menuitemcheckbox"
+											aria-checked={selectedOwners.includes(owner.id)}
+											on:click={() => toggleOwner(owner.id)}
+										>
+											<img
+												src={`${WEBUI_API_BASE_URL}/users/${owner.id}/profile/image`}
+												alt=""
+												class="size-3.5 shrink-0 rounded-full object-cover"
+											/>
+											<span class="min-w-0 flex-1 truncate text-start" title={owner.name}
+												>{owner.name}</span
+											>
+											{#if selectedOwners.includes(owner.id)}<Check
+													className="size-3! shrink-0"
+												/>{/if}
+										</button>
+									{:else}
+										<div class="px-2 py-1.5 text-xs text-base-400 dark:text-base-500">
+											{$i18n.t('No results')}
+										</div>
+									{/each}
+								</DropdownSub>
+							{/if}
+
 							<DropdownSub
 								contentClass="select-none z-50 max-h-80 overflow-y-auto"
 								maxWidth={320}
 								sideOffset={6}
 							>
-								<button
-									slot="trigger"
-									type="button"
-									class="flex h-[1.6875rem] w-full cursor-pointer select-none items-center gap-2 rounded-xl px-2 text-start text-[0.8125rem] outline-hidden"
-								>
+								<button slot="trigger" type="button" class={subRow}>
 									<span class="text-base-500 dark:text-base-400"
 										><TagIcon className="size-3.5" strokeWidth="1.5" /></span
 									>
@@ -775,7 +894,13 @@
 
 							{#if filterCount}
 								<hr class="border-base-50/30 dark:border-base-800/30" />
-								<button type="button" on:click={() => clearFilters(false)}>
+								<button
+									type="button"
+									on:click={() => {
+										filterDropdown?.close();
+										clearFilters(false);
+									}}
+								>
 									<XMark className="size-3.5" />{$i18n.t('Clear filters')}
 								</button>
 							{/if}
@@ -811,11 +936,7 @@
 							<hr class="border-base-50/30 dark:border-base-800/30" />
 
 							<DropdownSub contentClass="select-none z-50" maxWidth={320} sideOffset={6}>
-								<button
-									slot="trigger"
-									type="button"
-									class="flex h-[1.6875rem] w-full cursor-pointer select-none items-center gap-2 rounded-xl px-2 text-start text-[0.8125rem] outline-hidden"
-								>
+								<button slot="trigger" type="button" class={subRow}>
 									<span class="min-w-0 flex-1 truncate text-start">{$i18n.t('Ordering')}</span>
 									<span class="truncate text-base-500 dark:text-base-400"
 										>{sortKey === 'name' ? $i18n.t('Title') : $i18n.t('Updated')}</span
@@ -855,23 +976,34 @@
 						<button
 							type="button"
 							class={iconButton}
-							aria-label={$i18n.t('New Note')}
-							title={$i18n.t('New Note')}
+							aria-label={$i18n.t('Actions')}
+							title={$i18n.t('Actions')}
 						>
-							<Plus className="size-3.5" strokeWidth="2" />
+							<EllipsisHorizontal className="size-3.5" />
 						</button>
 
-						<DropdownMenu slot="content" className="w-44">
-							<button type="button" on:click={newNoteHandler}>
-								<FileNavIcon name="file-plus" size={14} />
-								<span class="flex-1 text-start">{$i18n.t('New Note')}</span>
+						<DropdownMenu slot="content" className="w-52">
+							<button type="button" on:click={() => (showGraph = true)}>
+								<FileNavIcon name="graph" size={14} />
+								<span class="flex-1 text-start">{$i18n.t('Graph view')}</span>
 							</button>
+							<hr class="border-base-50/30 dark:border-base-800/30" />
 							<button type="button" on:click={() => notesImportInputElement?.click()}>
 								<FileNavIcon name="upload" size={14} />
 								<span class="flex-1 text-start">{$i18n.t('Import txt/md')}</span>
 							</button>
 						</DropdownMenu>
 					</Dropdown>
+
+					<button
+						type="button"
+						class={iconButton}
+						aria-label={$i18n.t('New Note')}
+						title={$i18n.t('New Note')}
+						on:click={newNoteHandler}
+					>
+						<Plus className="size-3.5" strokeWidth="2" />
+					</button>
 				</div>
 			</div>
 
@@ -887,6 +1019,18 @@
 					{/if}
 					{#if permission}
 						{@render chip($i18n.t('Access'), $i18n.t('Read Only'), () => (permission = null))}
+					{/if}
+					{#if selectedOwners.length}
+						{@const picked = selectedOwners.map(
+							(id) => ownerOptions.find((owner) => owner.id === id)?.name ?? id
+						)}
+						{@render chip(
+							$i18n.t('Owner'),
+							picked.length > 2
+								? $i18n.t('{{count}} selected', { count: picked.length })
+								: picked.join(', '),
+							() => (selectedOwners = [])
+						)}
 					{/if}
 					{#if selectedTags.length}
 						{@const picked = selectedTags.map(
@@ -1042,7 +1186,7 @@
 															{#if note.data?.content?.md?.trim()}
 																<span
 																	dir="auto"
-																	class="absolute start-0 top-0 block w-full whitespace-pre-line break-words p-1.5 [text-align:match-parent] text-[10px] leading-[13px] text-base-500 dark:text-base-400"
+																	class="absolute start-0 top-0 block w-full whitespace-pre-line break-words p-1.5 text-start text-[10px] leading-[13px] text-base-500 dark:text-base-400"
 																	><span class="block text-base-800 dark:text-base-200"
 																		>{note.title}</span
 																	>{note.data.content.md.slice(0, 600)}</span
@@ -1152,7 +1296,7 @@
 																: 'opacity-0'}"
 															type="button"
 															data-focus-row={note.id}
-															aria-label={$i18n.t('Note Menu')}
+															aria-label={$i18n.t('More')}
 														>
 															<FileNavIcon name="three-dots" size={12} strokeWidth={1.4} />
 														</button>

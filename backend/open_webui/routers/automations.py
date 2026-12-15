@@ -5,7 +5,7 @@ import logging
 import time
 from typing import Any, Literal, Optional
 
-from fastapi import APIRouter, Depends, HTTPException, Request, status
+from fastapi import APIRouter, Depends, HTTPException, Query, Request, status
 from fastapi.responses import JSONResponse
 from open_webui.constants import ERROR_MESSAGES
 from open_webui.events import EVENTS, publish_event
@@ -30,7 +30,7 @@ from open_webui.models.groups import Groups
 from open_webui.utils.access_control.automations import can_manage_automation, has_automation_access
 from open_webui.utils.access_control.folders import has_folder_write_access
 from open_webui.utils.access_control import has_permission, validate_access_grants
-from open_webui.utils.auth import get_admin_user, get_verified_user
+from open_webui.utils.auth import get_admin_user, get_verified_user, is_verified_user
 from open_webui.utils.agents.discovery import get_models as get_agent_models
 from open_webui.utils.automations import (
     execute_automation,
@@ -76,6 +76,8 @@ async def check_automations_permission(request, user):
 
 
 async def can_use_automation_webhooks(user) -> bool:
+    if not is_verified_user(user):
+        return False
     config = await Config.get_many('automations.enable', 'automations.webhooks.enable', 'user.permissions')
     if not config.get('automations.enable') or not config.get('automations.webhooks.enable'):
         return False
@@ -232,7 +234,11 @@ async def enrich_automation(automation: AutomationModel, db: AsyncSession, viewe
     )
     return AutomationResponse(
         # The webhook URL starts runs as the owner, so only the owner sees its token.
-        **{**automation.model_dump(), 'data': automation.data if is_owner else hide_webhook_token(automation.data)},
+        **{
+            **automation.model_dump(),
+            'data': automation.data if is_owner else hide_webhook_token(automation.data),
+            'is_active': automation.is_active and not (owner and owner.archived_at),
+        },
         last_run=last_run,
         next_runs=[
             run
@@ -256,10 +262,14 @@ async def get_automation_items(
     folder_id: Optional[str] = None,
     page: Optional[int] = 1,
     view: Literal['all', 'mine', 'shared'] = 'all',
+    owner_ids: list[str] = Query(default=[]),
     user=Depends(get_verified_user),
     db: AsyncSession = Depends(get_async_session),
 ):
     await check_automations_permission(request, user)
+    if len(owner_ids) > 50:
+        raise HTTPException(status_code=422, detail='Too many filters')
+
     limit = PAGE_ITEM_COUNT
     page = max(1, page)
     skip = (page - 1) * limit
@@ -274,6 +284,7 @@ async def get_automation_items(
         limit=limit,
         view=view,
         group_ids=group_ids,
+        owner_ids=owner_ids,
         db=db,
     )
 
@@ -281,10 +292,9 @@ async def get_automation_items(
     ids = [item.id for item in result.items]
     latest_runs = await AutomationRuns.get_latest_batch(ids, db=db) if ids else {}
     shared = [item for item in result.items if item.user_id != user.id]
-    owners = {
-        u.id: UserResponse(**u.model_dump())
-        for u in await Users.get_users_by_user_ids(list({item.user_id for item in result.items}), db=db)
-    }
+    users = await Users.get_users_by_user_ids(list({item.user_id for item in result.items}), db=db)
+    owners = {u.id: UserResponse(**u.model_dump()) for u in users}
+    archived_owner_ids = {u.id for u in users if u.archived_at}
     writable = (
         {item.id for item in shared}
         if user.role == 'admin'
@@ -303,13 +313,30 @@ async def get_automation_items(
         is_owner = item.user_id == user.id
         items.append(
             AutomationResponse(
-                **{**item.model_dump(), 'data': item.data if is_owner else hide_webhook_token(item.data)},
+                **{
+                    **item.model_dump(),
+                    'data': item.data if is_owner else hide_webhook_token(item.data),
+                    'is_active': item.is_active and item.user_id not in archived_owner_ids,
+                },
                 last_run=latest_runs.get(item.id),
                 user=owners.get(item.user_id),
-                write_access=is_owner or item.id in writable,
+                write_access=item.user_id not in archived_owner_ids and (is_owner or item.id in writable),
             )
         )
     return {'items': items, 'total': result.total}
+
+
+@router.get('/owners', response_model=list[dict])
+async def get_automation_owners(
+    request: Request,
+    user=Depends(get_verified_user),
+    db: AsyncSession = Depends(get_async_session),
+):
+    """Who owns the automations the list shows, you first, for its owner filter."""
+    await check_automations_permission(request, user)
+    group_ids = [group.id for group in await Groups.get_groups_by_member_id(user.id, db=db, include_inherited=True)]
+    owners = await Automations.get_owners(user.id, group_ids, db=db)
+    return sorted(owners, key=lambda owner: owner['id'] != user.id)
 
 
 @router.get('/models')

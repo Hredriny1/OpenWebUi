@@ -60,7 +60,13 @@ const labels = (t: Translate, name: string): Labels | null => {
 		case 'view_note':
 			return [t('Reading note'), t('Read note'), t('Failed to read note')];
 		case 'manage_note':
-			return [t('Saving note'), t('Saved note'), t('Failed to save note')];
+			return [t('Managing note'), t('Managed note'), t('Failed to manage note')];
+
+		// Canvas
+		case 'search_canvases':
+			return [t('Searching canvases'), t('Searched canvases'), t('Failed to search canvases')];
+		case 'manage_canvas':
+			return [t('Managing canvas'), t('Managed canvas'), t('Failed to manage canvas')];
 
 		// Knowledge
 		case 'list_knowledge':
@@ -98,6 +104,14 @@ const labels = (t: Translate, name: string): Labels | null => {
 			return [t('Reading file'), t('Read file'), t('Failed to read file')];
 		case 'display_file':
 			return [t('Showing file'), t('Showed file'), t('Failed to show file')];
+
+		// Machine tabs
+		case 'manage_browser':
+			return [t('Managing browser'), t('Managed browser'), t('Failed to manage browser')];
+		case 'manage_terminal':
+			return [t('Managing terminal'), t('Managed terminal'), t('Failed to manage terminal')];
+		case 'manage_desktop':
+			return [t('Managing desktop'), t('Managed desktop'), t('Failed to manage desktop')];
 
 		// Channels
 		case 'search_channels':
@@ -149,8 +163,8 @@ const labels = (t: Translate, name: string): Labels | null => {
 			return [t('Updating skill'), t('Updated skill'), t('Failed to update skill')];
 		case 'create_skill':
 			return [t('Creating skill'), t('Created skill'), t('Failed to create skill')];
-		case 'create_tool':
-			return [t('Creating tool'), t('Created tool'), t('Failed to create tool')];
+		case 'manage_tool':
+			return [t('Managing tool'), t('Managed tool'), t('Failed to manage tool')];
 
 		// Models
 		case 'manage_model':

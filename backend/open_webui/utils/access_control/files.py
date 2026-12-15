@@ -1,8 +1,11 @@
 import logging
 
+from open_webui.env import ENABLE_TOOL_SERVERS
 from open_webui.models.access_grants import AccessGrants
+from open_webui.models.canvases import Canvases
 from open_webui.models.channels import Channels
 from open_webui.models.chats import Chats
+from open_webui.models.config import Config
 from open_webui.models.files import Files
 from open_webui.models.folders import FolderModel
 from open_webui.models.groups import Groups
@@ -10,6 +13,8 @@ from open_webui.models.knowledge import Knowledges
 from open_webui.models.models import Models
 from open_webui.models.notes import NoteModel, Notes, get_note_files
 from open_webui.models.users import UserModel, Users
+from open_webui.utils.access_control import has_connection_access
+from open_webui.utils.access_control.canvases import has_canvas_access
 from open_webui.utils.access_control.notes import has_note_access
 from sqlalchemy.ext.asyncio import AsyncSession
 
@@ -59,8 +64,10 @@ async def has_access_to_file(
     - Knowledge bases (ownership or access grants)
     - Shared workspace models that attach the file directly
     - Channels the user is a member of
+    - The canvas the file was uploaded to (read only)
     - Shared chats where the file owner owns the chat or attached the file (read only)
     - Shared notes whose owner owns the attached file (read only)
+    - Tool server connections that use the file as their icon (read only)
 
     NOTE: This does NOT check direct file ownership — callers should check
     file.user_id == user.id separately before calling this.
@@ -101,6 +108,15 @@ async def has_access_to_file(
     channels = await Channels.get_channels_by_file_id_and_user_id(file_id, user.id, db=db)
     if access_type == 'read' and channels:
         return True
+
+    # An image on a canvas is uploaded to it: the file itself says which canvas, as only its owner can set.
+    if access_type == 'read':
+        file = await Files.get_file_by_id(file_id, db=db)
+        data = (file.meta or {}).get('data') if file else None
+        canvas_id = data.get('canvas_id') if isinstance(data, dict) else None
+        canvas = await Canvases.get_canvas_by_id(canvas_id, db=db) if canvas_id else None
+        if canvas and await has_canvas_access(user.id, canvas, 'read', db):
+            return True
 
     # Check if the file is associated with any chats the user has access to
     shared_chat_ids = await Chats.get_shared_chat_ids_by_file_id(file_id, owner_id=file_owner_id, db=db)
@@ -144,16 +160,27 @@ async def has_access_to_file(
     if user.id in model_owners.values():
         return True
 
-    return bool(
-        await AccessGrants.get_accessible_resource_ids(
-            user_id=user.id,
-            resource_type='model',
-            resource_ids=list(model_owners),
-            permission=access_type,
-            user_group_ids=user_group_ids,
-            db=db,
-        )
-    )
+    if await AccessGrants.get_accessible_resource_ids(
+        user_id=user.id,
+        resource_type='model',
+        resource_ids=list(model_owners),
+        permission=access_type,
+        user_group_ids=user_group_ids,
+        db=db,
+    ):
+        return True
+
+    if access_type == 'read' and ENABLE_TOOL_SERVERS:
+        file_content_url = f'/api/v1/files/{file_id}/content'
+        for connection in await Config.get('tool_server.connections', [], db=db) or []:
+            if (
+                (connection.get('config') or {}).get('enable')
+                and (connection.get('info') or {}).get('profile_image_url') == file_content_url
+                and await has_connection_access(user, connection, user_group_ids)
+            ):
+                return True
+
+    return False
 
 
 async def get_accessible_folder_files(

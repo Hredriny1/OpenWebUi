@@ -193,12 +193,13 @@ async def search_notes(
     direction: Optional[str] = None,
     page: Optional[int] = 1,
     tag_ids: list[str] = Query(default=[]),
+    owner_ids: list[str] = Query(default=[]),
     user=Depends(get_verified_user),
     db: AsyncSession = Depends(get_async_session),
 ):
     await check_notes_access(user, db=db)
 
-    if len(tag_ids) > 50:
+    if len(tag_ids) > 50 or len(owner_ids) > 50:
         raise HTTPException(status_code=422, detail='Too many filters')
 
     limit = None
@@ -212,6 +213,8 @@ async def search_notes(
         filter['query'] = query
     if tag_ids:
         filter['tag_ids'] = tag_ids
+    if owner_ids:
+        filter['owner_ids'] = owner_ids
     if view_option:
         filter['view_option'] = view_option
     if permission:
@@ -257,6 +260,48 @@ async def get_note_tag_counts(
         filter['user_id'] = user.id
 
     return await Notes.get_tag_counts(filter, permission=permission or 'write', db=db)
+
+
+@router.get('/owners', response_model=list[dict])
+async def get_note_owners(
+    permission: Optional[str] = None,
+    user=Depends(get_verified_user),
+    db: AsyncSession = Depends(get_async_session),
+):
+    """Who owns the notes the list shows, you first, for its owner filter."""
+    await check_notes_access(user, db=db)
+
+    filter = {}
+    if not user.role == 'admin' or not BYPASS_ADMIN_ACCESS_CONTROL:
+        groups = await Groups.get_groups_by_member_id(user.id, db=db, include_inherited=True)
+        if groups:
+            filter['group_ids'] = [group.id for group in groups]
+
+        filter['user_id'] = user.id
+
+    owners = await Notes.get_owners(filter, permission=permission or 'write', db=db)
+    return sorted(owners, key=lambda owner: owner['id'] != user.id)
+
+
+async def get_read_filter(user, db: AsyncSession) -> dict:
+    """The access filter for notes this user can read, as the list endpoints build it."""
+    filter = {}
+    if not user.role == 'admin' or not BYPASS_ADMIN_ACCESS_CONTROL:
+        groups = await Groups.get_groups_by_member_id(user.id, db=db, include_inherited=True)
+        if groups:
+            filter['group_ids'] = [group.id for group in groups]
+        filter['user_id'] = user.id
+    return filter
+
+
+@router.get('/graph', response_model=dict)
+async def get_note_graph(
+    user=Depends(get_verified_user),
+    db: AsyncSession = Depends(get_async_session),
+):
+    """Pages the user can read and the links between them, for the graph view."""
+    await check_notes_access(user, db=db)
+    return await Notes.get_graph(await get_read_filter(user, db), db=db)
 
 
 class NoteTagForm(BaseModel):
@@ -429,6 +474,71 @@ async def get_note_by_id(
     )
 
 
+async def get_readable_note(id: str, user, db: AsyncSession) -> NoteModel:
+    await check_notes_access(user, db=db)
+    note = await Notes.get_note_by_id(id, db=db)
+    if not note:
+        raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail=ERROR_MESSAGES.NOT_FOUND)
+    if user.role != 'admin' and not await has_note_access(user.id, note, 'read', db):
+        raise HTTPException(status_code=status.HTTP_403_FORBIDDEN, detail=ERROR_MESSAGES.ACCESS_PROHIBITED)
+    return note
+
+
+@router.get('/{id}/backlinks', response_model=list[dict])
+async def get_note_backlinks(
+    id: str,
+    page_id: Optional[str] = None,
+    user=Depends(get_verified_user),
+    db: AsyncSession = Depends(get_async_session),
+):
+    """Links into this page from notes the user can read."""
+    await get_readable_note(id, user, db)
+    return await Notes.get_backlinks(id, page_id, await get_read_filter(user, db), db=db)
+
+
+@router.get('/{id}/history', response_model=list[dict])
+async def get_note_history(
+    id: str,
+    page_id: str,
+    user=Depends(get_verified_user),
+    db: AsyncSession = Depends(get_async_session),
+):
+    """A page's history, newest first, without the snapshots."""
+    await get_readable_note(id, user, db)
+    return await Notes.get_history(id, page_id, db=db)
+
+
+@router.get('/{id}/history/{history_id}', response_model=dict)
+async def get_note_history_by_id(
+    id: str,
+    history_id: str,
+    user=Depends(get_verified_user),
+    db: AsyncSession = Depends(get_async_session),
+):
+    await get_readable_note(id, user, db)
+    history = await Notes.get_history_by_id(id, history_id, db=db)
+    if not history:
+        raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail=ERROR_MESSAGES.NOT_FOUND)
+    return history
+
+
+@router.post('/{id}/history/{history_id}/restore', response_model=Optional[NoteModel])
+async def restore_note_history_by_id(
+    request: Request,
+    id: str,
+    history_id: str,
+    user=Depends(get_verified_user),
+    db: AsyncSession = Depends(get_async_session),
+):
+    """Replace the page with a snapshot; the current content is kept in history first."""
+    history = await Notes.get_history_by_id(id, history_id, db=db)
+    if not history:
+        raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail=ERROR_MESSAGES.NOT_FOUND)
+    return await update_note_by_id(
+        request, id, NoteUpdateForm(data={'content': history['snapshot']}, page_id=history['page_id']), user, db
+    )
+
+
 @router.get('/{id}/chat', response_model=ChatResponse)
 async def get_note_chat_by_id(
     request: Request,
@@ -458,7 +568,7 @@ async def get_note_chat_by_id(
         system = (
             f'CONTEXT:\nCurrent note id: {note.id}\n'
             'This chat is attached to the current note.\n'
-            'For edit requests like make this concise, rewrite, enhance, shorten, or update: call view_note then manage_note with update.\n'
+            'For edit requests like make this concise, rewrite, enhance, shorten, or update: call manage_note with view, then with update.\n'
             'Do not say an edit is done unless manage_note succeeds.'
         )
         if params.get('system') != system:
@@ -485,7 +595,7 @@ async def get_note_chat_by_id(
                     'system': (
                         f'CONTEXT:\nCurrent note id: {note.id}\n'
                         'This chat is attached to the current note.\n'
-                        'For edit requests like make this concise, rewrite, enhance, shorten, or update: call view_note then manage_note with update.\n'
+                        'For edit requests like make this concise, rewrite, enhance, shorten, or update: call manage_note with view, then with update.\n'
                         'Do not say an edit is done unless manage_note succeeds.'
                     )
                 },
@@ -533,7 +643,7 @@ async def get_note_chats_by_id(
         system = (
             f'CONTEXT:\nCurrent note id: {note.id}\n'
             'This chat is attached to the current note.\n'
-            'For edit requests like make this concise, rewrite, enhance, shorten, or update: call view_note then manage_note with update.\n'
+            'For edit requests like make this concise, rewrite, enhance, shorten, or update: call manage_note with view, then with update.\n'
             'Do not say an edit is done unless manage_note succeeds.'
         )
         if params.get('system') != system:
@@ -577,7 +687,7 @@ async def create_note_chat_by_id(
                     'system': (
                         f'CONTEXT:\nCurrent note id: {note.id}\n'
                         'This chat is attached to the current note.\n'
-                        'For edit requests like make this concise, rewrite, enhance, shorten, or update: call view_note then manage_note with update.\n'
+                        'For edit requests like make this concise, rewrite, enhance, shorten, or update: call manage_note with view, then with update.\n'
                         'Do not say an edit is done unless manage_note succeeds.'
                     )
                 },

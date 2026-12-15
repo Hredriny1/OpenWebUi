@@ -166,6 +166,20 @@ export const visiblePinnedModels = derived([pinnedModels, models], ([$pinnedMode
 	)
 );
 
+export const canUseNotes = derived(
+	[config, user],
+	([$config, $user]) =>
+		($config?.features?.enable_notes ?? false) &&
+		($user?.role === 'admin' || ($user?.permissions?.features?.notes ?? true))
+);
+
+export const canUseCanvas = derived(
+	[config, user],
+	([$config, $user]) =>
+		($config?.features?.enable_canvas ?? false) &&
+		($user?.role === 'admin' || ($user?.permissions?.features?.canvas ?? true))
+);
+
 export const visibleControls = derived(
 	[config, user],
 	([$config, $user]) =>
@@ -237,7 +251,9 @@ export const activeChatTabId = writable<string | null>(null);
 /** A prompt the next new main chat sends. Set only by in-app actions, never from the URL. */
 export const newChatPrompt = writable<string | null>(null);
 export const chatTabRequest = writable<
-	{ parentChatId: string; prompt: string } | { folderId: string; chatId?: string } | null
+	| { parentChatId: string; prompt: string }
+	| { folderId: string; chatId?: string; draft?: { prompt: string; taskId: string } }
+	| null
 >(null);
 
 export type QueryData = {
@@ -523,6 +539,7 @@ type Config = {
 		enable_channels?: boolean;
 		enable_teams?: boolean;
 		enable_tasks?: boolean;
+		enable_canvas?: boolean;
 		enable_folders?: boolean;
 		enable_user_webhooks?: boolean;
 		enable_automations?: boolean;
@@ -537,6 +554,7 @@ type Config = {
 		enable_tools?: boolean;
 		enable_functions?: boolean;
 		enable_tool_servers?: boolean;
+		enable_runtimes?: boolean;
 		enable_machines?: boolean;
 		// The user's own machines, models and tool servers come from their Tether.
 		tether?: boolean;
@@ -579,4 +597,7 @@ export type SessionUser = {
 	name: string;
 	role: string;
 	profile_image_url: string;
+	bio?: string | null;
+	gender?: string | null;
+	date_of_birth?: string | null;
 };
