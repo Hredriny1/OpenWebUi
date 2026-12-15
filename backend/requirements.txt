@@ -27,7 +27,7 @@ starlette-compress==1.7.1
 Brotli==1.2.1
 brotlicffi==1.2.1.0; platform_python_implementation != 'CPython'
 httpx[socks,http2,zstd,cli,brotli]==0.28.1
-httpx2==2.16.0
+httpx2==2.18.1
 starsessions[redis]==2.2.1
 icalendar==7.3.0
 
